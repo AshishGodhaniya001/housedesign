@@ -121,7 +121,7 @@ The daily Vercel cron calls `/api/cron/cleanup` with `Authorization: Bearer $CRO
 
 To import the old local planner database, back up `backend/data/planner.db`, run the PostgreSQL migrations, then stop the old backend and run `npm run migrate:sqlite -- "path/to/planner.db"` from `backend`. The import is idempotent. It copies users and owned layouts; users will need to sign in again because SQLite sessions are not transferred. PBKDF2 passwords are upgraded to bcrypt cost 12 after the user's next successful login. The importer reports layouts without a mapped owner or with malformed JSON as skipped.
 
-For local database integration tests, start the disposable database with `docker compose up -d postgres` from `backend`, then set `TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/royalnest_test` and `DATABASE_SSL=disable` before `npm test`.
+For local database integration tests, start the disposable database with `docker compose up -d postgres` from `backend`, then set `TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:55432/royalnest_test` and `DATABASE_SSL=disable` before `npm test`.
 
 ## Live deployment
 
