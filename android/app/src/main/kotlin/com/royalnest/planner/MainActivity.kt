@@ -1,4 +1,4 @@
-package com.example.test_app
+package com.royalnest.planner
 
 import io.flutter.embedding.android.FlutterActivity
 

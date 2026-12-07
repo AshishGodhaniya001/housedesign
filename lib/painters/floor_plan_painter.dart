@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../models/room_model.dart';
 import '../models/structure_model.dart';
 import '../models/wall_model.dart';
+import '../utils/canvas_geometry.dart';
 
 class FloorPlanPainter extends CustomPainter {
   final List<RoomModel> rooms;
@@ -27,6 +28,19 @@ class FloorPlanPainter extends CustomPainter {
     required this.wallThickness,
     this.darkMode = false,
   });
+
+  static const Color _kSelectedGold = Color(0xFFE2BF73);
+  static const Color _kSelectedBlue = Color(0xFF2E63C7);
+  static const Color _kAccentGold = Color(0xFFE1BE74);
+  static const Color _kAccentBlue = Color(0xFF4C8DFF);
+  static const Color _kSnapGold = Color(0xFFF1D89F);
+  static const Color _kSnapGoldStroke = Color(0xFF7A5B22);
+  static const Color _kTextDark = Color(0xFFD4DEE9);
+  static const Color _kTextLight = Color(0xFF3C3C3C);
+  static const Color _kAreaTextDark = Color(0xFFC4CDD8);
+  static const Color _kAreaTextLight = Color(0xFF4F4F4F);
+
+  Color _sel(Color dark, Color light) => darkMode ? dark : light;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -106,7 +120,7 @@ class FloorPlanPainter extends CustomPainter {
   }
 
   void _drawGrid(Canvas canvas, Size size) {
-    const grid = 20.0;
+    const grid = kPlanGrid;
     final minor = Paint()
       ..color = darkMode
           ? const Color(0xFF90A2B8).withValues(alpha: 0.14)
@@ -227,7 +241,7 @@ class FloorPlanPainter extends CustomPainter {
       text,
       TextStyle(
         fontSize: 11,
-        color: darkMode ? Color(0xFFD4DEE9) : Color(0xFF3C3C3C),
+        color: _sel(_kTextDark, _kTextLight),
         fontWeight: FontWeight.w500,
       ),
       room.width - 8,
@@ -240,7 +254,7 @@ class FloorPlanPainter extends CustomPainter {
       text,
       style: TextStyle(
         fontSize: 11,
-        color: darkMode ? Color(0xFFD4DEE9) : Color(0xFF3C3C3C),
+        color: _sel(_kTextDark, _kTextLight),
         fontWeight: FontWeight.w500,
       ),
       offset: Offset(x, y),
@@ -294,7 +308,7 @@ class FloorPlanPainter extends CustomPainter {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.6
-        ..color = darkMode ? const Color(0xFFF1D89F) : const Color(0xFF7A5B22),
+        ..color = _sel(_kSnapGold, _kSnapGoldStroke),
     );
 
     final glyph = Paint()
@@ -364,7 +378,7 @@ class FloorPlanPainter extends CustomPainter {
       text,
       TextStyle(
         fontSize: 11,
-        color: darkMode ? Color(0xFFC4CDD8) : Color(0xFF4F4F4F),
+        color: _sel(_kAreaTextDark, _kAreaTextLight),
         fontWeight: FontWeight.w500,
       ),
       room.width - 12,
@@ -376,7 +390,7 @@ class FloorPlanPainter extends CustomPainter {
       text,
       style: TextStyle(
         fontSize: 11,
-        color: darkMode ? Color(0xFFC4CDD8) : Color(0xFF4F4F4F),
+        color: _sel(_kAreaTextDark, _kAreaTextLight),
         fontWeight: FontWeight.w500,
       ),
       offset: Offset(room.x + 6, y),
@@ -410,19 +424,15 @@ class FloorPlanPainter extends CustomPainter {
     ];
 
     final glow = Paint()
-      ..color = darkMode
-          ? const Color(0xFFE2BF73).withValues(alpha: 0.18)
-          : const Color(0xFF4C8DFF).withValues(alpha: 0.14);
+      ..color = _sel(_kSelectedGold, _kAccentBlue).withValues(alpha: darkMode ? 0.18 : 0.14);
     final outer = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.6
-      ..color = darkMode
-          ? const Color(0xFFE2BF73)
-          : const Color(0xFF2E63C7);
+      ..color = _sel(_kSelectedGold, _kSelectedBlue);
     final fill = Paint()
       ..color = darkMode ? const Color(0xFF132131) : const Color(0xFFFDFEFF);
     final core = Paint()
-      ..color = darkMode ? const Color(0xFFE2BF73) : const Color(0xFF2E63C7);
+      ..color = _sel(_kSelectedGold, _kSelectedBlue);
 
     for (final handle in handles) {
       canvas.drawCircle(handle.point, handle.isSideHandle ? 10 : 12, glow);
@@ -448,7 +458,7 @@ class FloorPlanPainter extends CustomPainter {
         ),
         core..color = core.color.withValues(alpha: 0.18),
       );
-      core.color = darkMode ? const Color(0xFFE2BF73) : const Color(0xFF2E63C7);
+      core.color = _sel(_kSelectedGold, _kSelectedBlue);
       if (handle.isSideHandle) {
         canvas.drawRRect(
           RRect.fromRectAndRadius(innerRect, const Radius.circular(2)),
@@ -463,9 +473,7 @@ class FloorPlanPainter extends CustomPainter {
   void _drawSelectedRoomFrame(Canvas canvas, Rect rect) {
     final outerRect = rect.inflate(5);
     final glow = Paint()
-      ..color = darkMode
-          ? const Color(0xFFE1BE74).withValues(alpha: 0.16)
-          : const Color(0xFF4C8DFF).withValues(alpha: 0.14)
+      ..color = _sel(_kAccentGold, _kAccentBlue).withValues(alpha: darkMode ? 0.16 : 0.14)
       ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 8);
     canvas.drawRRect(
       RRect.fromRectAndRadius(outerRect, const Radius.circular(10)),
@@ -473,9 +481,7 @@ class FloorPlanPainter extends CustomPainter {
     );
 
     final wash = Paint()
-      ..color = darkMode
-          ? const Color(0xFFE1BE74).withValues(alpha: 0.06)
-          : const Color(0xFF4C8DFF).withValues(alpha: 0.05);
+      ..color = _sel(_kAccentGold, _kAccentBlue).withValues(alpha: darkMode ? 0.06 : 0.05);
     canvas.drawRRect(
       RRect.fromRectAndRadius(rect, const Radius.circular(8)),
       wash,
@@ -486,7 +492,7 @@ class FloorPlanPainter extends CustomPainter {
       ..strokeWidth = 1.4
       ..color = darkMode
           ? const Color(0xFFF0D49A).withValues(alpha: 0.7)
-          : const Color(0xFF4C8DFF).withValues(alpha: 0.75);
+          : _kAccentBlue.withValues(alpha: 0.75);
     canvas.drawRRect(
       RRect.fromRectAndRadius(outerRect, const Radius.circular(10)),
       frame,
@@ -497,18 +503,16 @@ class FloorPlanPainter extends CustomPainter {
     if (snapGuides.isEmpty) return;
 
     final glow = Paint()
-      ..color = darkMode
-          ? const Color(0xFFE1BE74).withValues(alpha: 0.18)
-          : const Color(0xFF4C8DFF).withValues(alpha: 0.14)
+      ..color = _sel(_kAccentGold, _kAccentBlue).withValues(alpha: darkMode ? 0.18 : 0.14)
       ..strokeWidth = 6
       ..strokeCap = StrokeCap.round
       ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 6);
     final line = Paint()
-      ..color = darkMode ? const Color(0xFFF1D89F) : const Color(0xFF2E63C7)
+      ..color = _sel(_kSnapGold, _kSelectedBlue)
       ..strokeWidth = 1.6
       ..strokeCap = StrokeCap.round;
     final point = Paint()
-      ..color = darkMode ? const Color(0xFFF1D89F) : const Color(0xFF2E63C7);
+      ..color = _sel(_kSnapGold, _kSelectedBlue);
 
     for (final guide in snapGuides) {
       canvas.drawLine(guide.start, guide.end, glow);

@@ -3,6 +3,7 @@ import 'dart:math';
 
 import '../models/room_model.dart';
 import '../models/structure_model.dart';
+import '../utils/canvas_geometry.dart';
 
 enum RoomResizeCorner {
   topLeft,
@@ -23,7 +24,7 @@ class RoomController {
     required int floor,
     required Size canvas,
   }) {
-    const grid = 20.0;
+    const grid = kPlanGrid;
 
     for (double y = grid; y < canvas.height - height; y += grid) {
       for (double x = grid; x < canvas.width - width; x += grid) {
@@ -59,12 +60,35 @@ class RoomController {
   final List<List<RoomModel>> _undo = [];
   final List<List<RoomModel>> _redo = [];
 
-  static const double grid = 20.0;
+  static const double grid = kPlanGrid;
 
   RoomController(this.rooms, this.structures);
 
   // ---------- HELPERS ----------
   bool _rectsOverlap(Rect a, Rect b) => a.overlaps(b);
+  Rect _roomRect(RoomModel room) =>
+      Rect.fromLTWH(room.x, room.y, room.width, room.height);
+
+  bool _hitsRoom(
+    RoomModel room,
+    Rect roomRect, {
+    Iterable<RoomModel> ignoredRooms = const [],
+  }) {
+    final ignored = ignoredRooms.toSet();
+    for (final other in rooms) {
+      if (identical(other, room) || ignored.contains(other)) {
+        continue;
+      }
+      if (other.floor != room.floor) {
+        continue;
+      }
+      if (_rectsOverlap(roomRect, _roomRect(other))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   bool _hitsStructure(
     Rect roomRect, {
     Iterable<StructureModel> ignoredStructures = const [],
@@ -91,52 +115,82 @@ class RoomController {
 
   double _snap(double v) => (v / grid).round() * grid;
 
+  bool _canPlaceRoom(
+    RoomModel room,
+    Rect next,
+    Size canvas, {
+    Iterable<RoomModel> ignoredRooms = const [],
+    Iterable<StructureModel> ignoredStructures = const [],
+  }) =>
+      _withinCanvas(next, canvas) &&
+      !_hitsRoom(room, next, ignoredRooms: ignoredRooms) &&
+      !_hitsStructure(next, ignoredStructures: ignoredStructures);
+
   // ---------- MOVE (SAFE + SNAP) ----------
-  void moveRoomSafe(
+  bool moveRoomSafe(
     RoomModel room,
     double dx,
     double dy,
     Size canvas, {
+    bool snap = true,
+    Iterable<RoomModel> ignoredRooms = const [],
     Iterable<StructureModel> ignoredStructures = const [],
   }) {
-    final nx = _snap(room.x + dx);
-    final ny = _snap(room.y + dy);
+    final nx = snap ? _snap(room.x + dx) : room.x + dx;
+    final ny = snap ? _snap(room.y + dy) : room.y + dy;
 
     final next = Rect.fromLTWH(nx, ny, room.width, room.height);
-    if (!_withinCanvas(next, canvas)) return;
-    if (_hitsStructure(next, ignoredStructures: ignoredStructures)) return;
+    if (!_canPlaceRoom(
+      room,
+      next,
+      canvas,
+      ignoredRooms: ignoredRooms,
+      ignoredStructures: ignoredStructures,
+    )) {
+      return false;
+    }
 
     room.x = nx;
     room.y = ny;
+    return true;
   }
 
   // ---------- RESIZE (SAFE + SNAP) ----------
-  void resizeRoomSafe(
+  bool resizeRoomSafe(
     RoomModel room,
     double dw,
     double dh,
     Size canvas, {
+    Iterable<RoomModel> ignoredRooms = const [],
     Iterable<StructureModel> ignoredStructures = const [],
   }) {
     final double newW = max(60.0, room.width + dw);
     final double newH = max(60.0, room.height + dh);
 
     final next = Rect.fromLTWH(room.x, room.y, newW, newH);
-    if (!_withinCanvas(next, canvas)) return;
-    if (_hitsStructure(next, ignoredStructures: ignoredStructures)) return;
+    if (!_canPlaceRoom(
+      room,
+      next,
+      canvas,
+      ignoredRooms: ignoredRooms,
+      ignoredStructures: ignoredStructures,
+    )) {
+      return false;
+    }
 
     room.width = newW;
     room.height = newH;
+    return true;
   }
 
-  void resizeRoomFromCornerSafe(
+  bool resizeRoomFromCornerSafe(
     RoomModel room,
     RoomResizeCorner corner,
     Offset delta,
     Size canvas, {
+    Iterable<RoomModel> ignoredRooms = const [],
     Iterable<StructureModel> ignoredStructures = const [],
-  }
-  ) {
+  }) {
     const minSize = 60.0;
 
     final left = room.x;
@@ -193,19 +247,28 @@ class RoomController {
     }
 
     final next = Rect.fromLTRB(newLeft, newTop, newRight, newBottom);
-    if (!_withinCanvas(next, canvas)) return;
-    if (_hitsStructure(next, ignoredStructures: ignoredStructures)) return;
+    if (!_canPlaceRoom(
+      room,
+      next,
+      canvas,
+      ignoredRooms: ignoredRooms,
+      ignoredStructures: ignoredStructures,
+    )) {
+      return false;
+    }
 
     room
       ..x = next.left
       ..y = next.top
       ..width = next.width
       ..height = next.height;
+    return true;
   }
 
-  void snapRoomGeometry(
+  bool snapRoomGeometry(
     RoomModel room,
     Size canvas, {
+    Iterable<RoomModel> ignoredRooms = const [],
     Iterable<StructureModel> ignoredStructures = const [],
   }) {
     const minSize = 60.0;
@@ -239,31 +302,48 @@ class RoomController {
     bottom = bottom.clamp(top + minSize, canvas.height);
 
     final next = Rect.fromLTRB(left, top, right, bottom);
-    if (!_withinCanvas(next, canvas)) return;
-    if (_hitsStructure(next, ignoredStructures: ignoredStructures)) return;
+    if (!_canPlaceRoom(
+      room,
+      next,
+      canvas,
+      ignoredRooms: ignoredRooms,
+      ignoredStructures: ignoredStructures,
+    )) {
+      return false;
+    }
 
     room
       ..x = next.left
       ..y = next.top
       ..width = next.width
       ..height = next.height;
+    return true;
   }
 
-  void snapRoomPosition(
+  bool snapRoomPosition(
     RoomModel room,
     Size canvas, {
+    Iterable<RoomModel> ignoredRooms = const [],
     Iterable<StructureModel> ignoredStructures = const [],
   }) {
     final snappedX = _snap(room.x).clamp(0.0, canvas.width - room.width);
     final snappedY = _snap(room.y).clamp(0.0, canvas.height - room.height);
 
     final next = Rect.fromLTWH(snappedX, snappedY, room.width, room.height);
-    if (!_withinCanvas(next, canvas)) return;
-    if (_hitsStructure(next, ignoredStructures: ignoredStructures)) return;
+    if (!_canPlaceRoom(
+      room,
+      next,
+      canvas,
+      ignoredRooms: ignoredRooms,
+      ignoredStructures: ignoredStructures,
+    )) {
+      return false;
+    }
 
     room
       ..x = next.left
       ..y = next.top;
+    return true;
   }
 
   // ---------- DELETE ----------
@@ -351,32 +431,63 @@ class RoomController {
   }
 
   // ---------- ROOM TO ROOM SNAP ----------
-  void snapToNearby(RoomModel room, {double threshold = 12}) {
+  bool snapToNearby(RoomModel room, {double threshold = 12}) {
+    final original = _roomRect(room);
+    var moved = false;
+
+    bool tryMoveTo(double x, double y) {
+      final next = Rect.fromLTWH(_snap(x), _snap(y), room.width, room.height);
+      if (_hitsRoom(room, next)) {
+        return false;
+      }
+      room
+        ..x = next.left
+        ..y = next.top;
+      moved = true;
+      return true;
+    }
+
     for (final other in rooms) {
       if (other == room) continue;
+      if (other.floor != room.floor) continue;
 
       // SNAP LEFT
       if ((room.x - (other.x + other.width)).abs() < threshold) {
-        room.x = other.x + other.width;
+        tryMoveTo(other.x + other.width, room.y);
       }
 
       // SNAP RIGHT
       if (((room.x + room.width) - other.x).abs() < threshold) {
-        room.x = other.x - room.width;
+        tryMoveTo(other.x - room.width, room.y);
       }
 
       // SNAP TOP
       if ((room.y - (other.y + other.height)).abs() < threshold) {
-        room.y = other.y + other.height;
+        tryMoveTo(room.x, other.y + other.height);
       }
 
       // SNAP BOTTOM
       if (((room.y + room.height) - other.y).abs() < threshold) {
-        room.y = other.y - room.height;
+        tryMoveTo(room.x, other.y - room.height);
       }
     }
-    room.x = _snap(room.x);
-    room.y = _snap(room.y);
+    final snapped = Rect.fromLTWH(
+      _snap(room.x),
+      _snap(room.y),
+      room.width,
+      room.height,
+    );
+    if (!_hitsRoom(room, snapped)) {
+      room
+        ..x = snapped.left
+        ..y = snapped.top;
+      return moved || snapped != original;
+    }
+
+    room
+      ..x = original.left
+      ..y = original.top;
+    return false;
   }
 
   // ---------- AUTO PLACEMENT SUGGESTION ----------
@@ -384,18 +495,18 @@ class RoomController {
     for (final other in rooms) {
       if (other == room || other.floor != room.floor) continue;
 
-      // Bedroom → Bathroom
+      // Bedroom -> Bathroom
       if (room.type == RoomType.bedroom && other.type == RoomType.bathroom) {
         return other;
       }
 
-      // Kitchen → Living / Dining
+      // Kitchen -> Living / Dining
       if (room.type == RoomType.kitchen &&
           (other.type == RoomType.living || other.type == RoomType.other)) {
         return other;
       }
 
-      // Living → Balcony / Entrance (future)
+      // Living -> Balcony / Entrance (future)
     }
     return null;
   }

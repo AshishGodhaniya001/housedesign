@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../models/room_model.dart';
 import '../models/structure_model.dart';
@@ -7,7 +8,7 @@ import '../models/wall_model.dart';
 import '../controllers/room_controller.dart';
 import '../painters/floor_plan_painter.dart';
 
-enum EditMode { move, resize, structureMove, structureRotate }
+enum EditMode { move, resize, structureMove, structureRotate, selectMultiple }
 
 class EditableFloorView extends StatefulWidget {
   const EditableFloorView({
@@ -22,6 +23,9 @@ class EditableFloorView extends StatefulWidget {
     required this.wallThickness,
     required this.darkMode,
     this.canvasSize = const Size(360, 360),
+    this.enableMultiSelect = true,
+    this.enableSnapGuides = true,
+    this.enableAlignment = true,
   });
 
   final List<RoomModel> rooms;
@@ -34,6 +38,9 @@ class EditableFloorView extends StatefulWidget {
   final double wallThickness;
   final bool darkMode;
   final Size canvasSize;
+  final bool enableMultiSelect;
+  final bool enableSnapGuides;
+  final bool enableAlignment;
 
   @override
   State<EditableFloorView> createState() => EditableFloorViewState();
@@ -44,8 +51,13 @@ class EditableFloorViewState extends State<EditableFloorView> {
 
   late RoomController controller;
 
-  final Set<RoomModel> selectedRooms = {};
   RoomModel? activeRoom;
+
+  final Set<RoomModel> selectedRooms = {};
+  bool _isMultiSelecting = false;
+  Offset? _selectStartPosition;
+  Offset? _selectCurrentPosition;
+  Set<RoomModel> _selectBoxes = {};
   StructureModel? selectedStructure;
   EditMode? editMode;
   RoomResizeCorner? activeResizeCorner;
@@ -162,14 +174,23 @@ class EditableFloorViewState extends State<EditableFloorView> {
         room.y + room.height,
       ),
       RoomResizeCorner.bottomLeft: Offset(room.x, room.y + room.height),
-      RoomResizeCorner.leftCenter: Offset(
-        room.x,
-        room.y + room.height / 2,
-      ),
+      RoomResizeCorner.leftCenter: Offset(room.x, room.y + room.height / 2),
     };
   }
 
   RoomResizeCorner? _detectResizeCorner(RoomModel room, Offset pos) {
+    final horizontalInset = math.min(16.0, room.width * 0.2);
+    final verticalInset = math.min(16.0, room.height * 0.2);
+    final protectedInterior = Rect.fromLTWH(
+      room.x + horizontalInset,
+      room.y + verticalInset,
+      math.max(0, room.width - horizontalInset * 2),
+      math.max(0, room.height - verticalInset * 2),
+    );
+    if (protectedInterior.contains(pos)) {
+      return null;
+    }
+
     for (final entry in _roomHandles(room).entries) {
       final isSideHandle = switch (entry.key) {
         RoomResizeCorner.topCenter ||
@@ -178,7 +199,7 @@ class EditableFloorViewState extends State<EditableFloorView> {
         RoomResizeCorner.leftCenter => true,
         _ => false,
       };
-      if (_isNearHandle(pos, entry.value, radius: isSideHandle ? 24 : 26)) {
+      if (_isNearHandle(pos, entry.value, radius: isSideHandle ? 14 : 16)) {
         return entry.key;
       }
     }
@@ -282,16 +303,14 @@ class EditableFloorViewState extends State<EditableFloorView> {
           _AttachedStructureSnapshot(
             structure: structure,
             mode: _RoomAttachmentMode.inside,
-            xRatio:
-                ((structure.x - room.x - insetX) / availableWidth).clamp(
-                  0.0,
-                  1.0,
-                ),
-            yRatio:
-                ((structure.y - room.y - insetY) / availableHeight).clamp(
-                  0.0,
-                  1.0,
-                ),
+            xRatio: ((structure.x - room.x - insetX) / availableWidth).clamp(
+              0.0,
+              1.0,
+            ),
+            yRatio: ((structure.y - room.y - insetY) / availableHeight).clamp(
+              0.0,
+              1.0,
+            ),
             baseWidth: structure.width,
             baseHeight: structure.height,
             baseRotation: structure.rotation,
@@ -308,10 +327,10 @@ class EditableFloorViewState extends State<EditableFloorView> {
         structure.y + structure.height / 2,
       );
       final wallOffset = switch (side) {
-        _RoomAttachmentSide.left || _RoomAttachmentSide.right =>
-          center.dy - room.y,
-        _RoomAttachmentSide.top || _RoomAttachmentSide.bottom =>
-          center.dx - room.x,
+        _RoomAttachmentSide.left ||
+        _RoomAttachmentSide.right => center.dy - room.y,
+        _RoomAttachmentSide.top ||
+        _RoomAttachmentSide.bottom => center.dx - room.x,
       };
 
       snapshots.add(
@@ -375,10 +394,7 @@ class EditableFloorViewState extends State<EditableFloorView> {
       _RoomAttachmentSide.top || _RoomAttachmentSide.bottom => room.width,
     };
     final span = allowResize
-        ? math.min(
-            attachment.baseWidth,
-            math.max(24.0, edgeLength - (pad * 2)),
-          )
+        ? math.min(attachment.baseWidth, math.max(24.0, edgeLength - (pad * 2)))
         : attachment.baseWidth;
     final safePad = math.min(pad, math.max(0.0, (edgeLength - span) / 2));
     final minCenter = (span / 2) + safePad;
@@ -483,6 +499,15 @@ class EditableFloorViewState extends State<EditableFloorView> {
     _snapGuides = [];
   }
 
+  void _beginMultiSelect(Offset localPosition) {
+    _isMultiSelecting = true;
+    _selectStartPosition = localPosition;
+    _selectCurrentPosition = localPosition;
+    _selectBoxes = {};
+    _dragStartLocalPosition = localPosition;
+    editMode = EditMode.selectMultiple;
+  }
+
   bool _shouldActivateGesture(Offset localPosition) {
     final start = _dragStartLocalPosition;
     if (start == null) return true;
@@ -520,7 +545,12 @@ class EditableFloorViewState extends State<EditableFloorView> {
 
     for (final other in widget.rooms) {
       if (other == room || other.floor != room.floor) continue;
-      final otherRect = Rect.fromLTWH(other.x, other.y, other.width, other.height);
+      final otherRect = Rect.fromLTWH(
+        other.x,
+        other.y,
+        other.width,
+        other.height,
+      );
       final otherAnchorsX = <double>[
         otherRect.left,
         otherRect.center.dx,
@@ -561,7 +591,8 @@ class EditableFloorViewState extends State<EditableFloorView> {
         for (final otherY in otherAnchorsY) {
           final delta = (roomY - otherY).abs();
           if (delta > threshold) continue;
-          if (horizontalCandidate == null || delta < horizontalCandidate.delta) {
+          if (horizontalCandidate == null ||
+              delta < horizontalCandidate.delta) {
             horizontalCandidate = _GuideCandidate(
               delta: delta,
               line: SnapGuideLine(
@@ -746,6 +777,57 @@ class EditableFloorViewState extends State<EditableFloorView> {
 
   bool get hasMultiSelection => selectedRooms.length >= 2;
 
+  // ---- Public API used by the editor shell (ResultScreen) ----
+
+  /// The primary selected room, used by the properties inspector.
+  RoomModel? get inspectorRoom =>
+      selectedRooms.isNotEmpty ? selectedRooms.first : null;
+
+  bool get inspectorHasSelection => selectedRooms.isNotEmpty;
+  bool get inspectorIsMulti => selectedRooms.length > 1;
+
+  /// Selects a single room (deselecting structures and any multi-selection).
+  void selectRoom(RoomModel room) {
+    setState(() {
+      selectedStructure = null;
+      selectedRooms
+        ..clear()
+        ..add(room);
+      activeRoom = null;
+      editMode = null;
+      activeResizeCorner = null;
+    });
+  }
+
+  void clearSelection() {
+    setState(() {
+      selectedRooms.clear();
+      selectedStructure = null;
+      activeRoom = null;
+      editMode = null;
+      activeResizeCorner = null;
+    });
+  }
+
+  /// Refreshes the plan and notifies the parent after an inspector edit.
+  void commitInspectorEdit() {
+    setState(() {});
+    widget.onLayoutChanged();
+  }
+
+  void deleteInspectorSelection() {
+    final targets = selectedRooms.toList();
+    if (targets.isEmpty) return;
+    for (final room in targets) {
+      widget.onDeleteRoom(room);
+    }
+    setState(() {
+      selectedRooms.clear();
+      activeRoom = null;
+    });
+    widget.onLayoutChanged();
+  }
+
   void alignLeft() => setState(() => controller.alignLeft(selectedRooms));
   void alignCenterX() => setState(() => controller.alignCenterX(selectedRooms));
   void alignRight() => setState(() => controller.alignRight(selectedRooms));
@@ -762,9 +844,29 @@ class EditableFloorViewState extends State<EditableFloorView> {
         ? _structureDeleteButtonPosition(selectedStructure!)
         : null;
 
+    // Multi-select selection box
+    final marqueeStart = _selectStartPosition;
+    final marqueeEnd = _selectCurrentPosition;
+    final selectionBox = _isMultiSelecting &&
+            marqueeStart != null &&
+            marqueeEnd != null
+        ? Rect.fromPoints(marqueeStart, marqueeEnd)
+        : null;
+
     return Stack(
       clipBehavior: Clip.none,
       children: [
+        if (selectionBox != null)
+          Positioned(
+            left: selectionBox.left,
+            top: selectionBox.top,
+            width: selectionBox.width,
+            height: selectionBox.height,
+            child: CustomPaint(
+              painter: _SelectionPainter(selectionBox, _selectBoxes),
+              size: widget.canvasSize,
+            ),
+          ),
         GestureDetector(
           onTapDown: (d) {
             if (selectedStructure != null) {
@@ -899,15 +1001,39 @@ class EditableFloorViewState extends State<EditableFloorView> {
               _activeRoomAttachments = _captureRoomAttachments(activeRoom!);
               _beginGesture(d.localPosition);
             } else {
-              activeResizeCorner = null;
-              _activeRoomAttachments = [];
-              _snapGuides = [];
-              _activeRoomDragSnapshot = null;
-              _dragStartLocalPosition = null;
+              if (widget.enableMultiSelect) {
+                selectedStructure = null;
+                _beginMultiSelect(d.localPosition);
+              } else {
+                activeResizeCorner = null;
+                _activeRoomAttachments = [];
+                _snapGuides = [];
+                _activeRoomDragSnapshot = null;
+                _dragStartLocalPosition = null;
+              }
             }
           },
           onPanUpdate: (d) {
             setState(() {
+              if (_isMultiSelecting && _selectStartPosition != null) {
+                _selectCurrentPosition = d.localPosition;
+                final marquee = Rect.fromPoints(
+                  _selectStartPosition!,
+                  d.localPosition,
+                );
+                _selectBoxes = widget.rooms
+                    .where((room) {
+                      final r = Rect.fromLTWH(
+                        room.x,
+                        room.y,
+                        room.width,
+                        room.height,
+                      );
+                      return marquee.overlaps(r);
+                    })
+                    .toSet();
+                return;
+              }
               if (!_shouldActivateGesture(d.localPosition)) {
                 return;
               }
@@ -950,14 +1076,16 @@ class EditableFloorViewState extends State<EditableFloorView> {
                 if (_activeRoomDragSnapshot != null) {
                   _activeRoomDragSnapshot!.applyTo(activeRoom!);
                 }
-                controller.resizeRoomFromCornerSafe(
+                final resized = controller.resizeRoomFromCornerSafe(
                   activeRoom!,
                   activeResizeCorner!,
                   totalDelta,
                   widget.canvasSize,
-                  ignoredStructures: _attachedStructures(_activeRoomAttachments),
+                  ignoredStructures: _attachedStructures(
+                    _activeRoomAttachments,
+                  ),
                 );
-                if (_activeRoomAttachments.isNotEmpty) {
+                if (resized && _activeRoomAttachments.isNotEmpty) {
                   _applyRoomAttachmentsForResize(
                     activeRoom!,
                     _activeRoomAttachments,
@@ -968,16 +1096,17 @@ class EditableFloorViewState extends State<EditableFloorView> {
                 if (_activeRoomDragSnapshot != null) {
                   _activeRoomDragSnapshot!.applyTo(activeRoom!);
                 }
-                activeRoom!
-                  ..x = (activeRoom!.x + totalDelta.dx).clamp(
-                    0.0,
-                    widget.canvasSize.width - activeRoom!.width,
-                  )
-                  ..y = (activeRoom!.y + totalDelta.dy).clamp(
-                    0.0,
-                    widget.canvasSize.height - activeRoom!.height,
-                  );
-                if (_activeRoomAttachments.isNotEmpty) {
+                final moved = controller.moveRoomSafe(
+                  activeRoom!,
+                  totalDelta.dx,
+                  totalDelta.dy,
+                  widget.canvasSize,
+                  snap: false,
+                  ignoredStructures: _attachedStructures(
+                    _activeRoomAttachments,
+                  ),
+                );
+                if (moved && _activeRoomAttachments.isNotEmpty) {
                   _applyRoomAttachmentsForMove(
                     activeRoom!,
                     _activeRoomAttachments,
@@ -990,7 +1119,8 @@ class EditableFloorViewState extends State<EditableFloorView> {
           onPanEnd: (_) {
             if (selectedStructure != null) {
               setState(() {
-                if (editMode == EditMode.structureMove && _hasExceededGestureSlop) {
+                if (editMode == EditMode.structureMove &&
+                    _hasExceededGestureSlop) {
                   if (_activeStructureDragSnapshot != null) {
                     selectedStructure!
                       ..width = _activeStructureDragSnapshot!.width
@@ -1016,7 +1146,8 @@ class EditableFloorViewState extends State<EditableFloorView> {
 
             if (activeRoom != null) {
               setState(() {
-                if (!_hasExceededGestureSlop && _activeRoomDragSnapshot != null) {
+                if (!_hasExceededGestureSlop &&
+                    _activeRoomDragSnapshot != null) {
                   _activeRoomDragSnapshot!.applyTo(activeRoom!);
                 } else if (editMode == EditMode.move) {
                   controller.snapRoomPosition(
@@ -1049,9 +1180,28 @@ class EditableFloorViewState extends State<EditableFloorView> {
                     );
                   }
                 }
-                _snapGuides = [];
               });
               widget.onLayoutChanged();
+            }
+
+            // Complete multi-select marquee
+            if (_isMultiSelecting) {
+              setState(() {
+                selectedStructure = null;
+                editMode = null;
+                activeResizeCorner = null;
+                selectedRooms
+                  ..clear()
+                  ..addAll(_selectBoxes);
+                _isMultiSelecting = false;
+                _selectBoxes = {};
+                _selectStartPosition = null;
+                _selectCurrentPosition = null;
+                _snapGuides = [];
+                _activeRoomAttachments = [];
+              });
+              widget.onLayoutChanged();
+              return;
             }
 
             activeRoom = null;
@@ -1188,6 +1338,7 @@ class _DeleteChip extends StatelessWidget {
 }
 
 enum _RoomAttachmentSide { left, right, top, bottom }
+
 enum _RoomAttachmentMode { wall, inside }
 
 class _AttachedStructureSnapshot {
@@ -1266,4 +1417,41 @@ class _GuideCandidate {
 
   final double delta;
   final SnapGuideLine line;
+}
+
+class _SelectionPainter extends CustomPainter {
+  _SelectionPainter(this.selectionRect, this.selectedRooms);
+
+  final Rect selectionRect;
+  final Set<RoomModel> selectedRooms;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final fillPaint = Paint()
+      ..color = Colors.blue.withValues(alpha: 0.15)
+      ..style = PaintingStyle.fill;
+    canvas.drawRect(selectionRect, fillPaint);
+
+    final borderPaint = Paint()
+      ..color = Colors.blue
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0;
+    canvas.drawRect(selectionRect, borderPaint);
+
+    final roomPaint = Paint()
+      ..color = Colors.blue
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0;
+    for (final room in selectedRooms) {
+      canvas.drawRect(
+        Rect.fromLTWH(room.x, room.y, room.width, room.height),
+        roomPaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _SelectionPainter old) =>
+      selectionRect != old.selectionRect ||
+      !setEquals(selectedRooms, old.selectedRooms);
 }

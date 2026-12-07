@@ -1,11 +1,18 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
 import '../models/room_model.dart';
 import '../services/api_service.dart';
+import '../services/auto_planner.dart';
+import '../services/layout_storage.dart';
 import '../services/session_storage.dart';
+import '../services/theme_controller.dart';
+import '../theme/app_colors.dart';
+import '../widgets/auth_dialog.dart';
 import '../widgets/input_landing_cards.dart';
+import '../widgets/server_settings_dialog.dart';
 
 class InputScreen extends StatefulWidget {
   const InputScreen({super.key});
@@ -19,10 +26,30 @@ class _InputScreenState extends State<InputScreen> {
   Map<String, dynamic>? _authUser;
   bool _sessionReady = false;
 
+  int _tabIndex = 0;
+  List<PlannerDesignInfo> _recentDesigns = const [];
+
+  final TextEditingController _aiPromptCtrl = TextEditingController();
+  bool _aiLoading = false;
+  String? _aiError;
+
+  static const List<String> _aiExamples = [
+    '3 BHK modern villa on a 40x60 plot with car parking and a balcony',
+    '2 storey house, 2 bedrooms upstairs, living and kitchen downstairs',
+    'Compact 1 BHK flat layout with open kitchen for a 30x50 site',
+    'Vastu-friendly single storey home with pooja room and big living hall',
+  ];
+
   @override
   void initState() {
     super.initState();
     _restoreSession();
+  }
+
+  @override
+  void dispose() {
+    _aiPromptCtrl.dispose();
+    super.dispose();
   }
 
   Future<void> _restoreSession() async {
@@ -34,6 +61,43 @@ class _InputScreenState extends State<InputScreen> {
       _authUser = user;
       _sessionReady = true;
     });
+    _refreshRecentDesigns();
+  }
+
+  Future<void> _refreshRecentDesigns() async {
+    final token = _authToken;
+    try {
+      List<PlannerDesignInfo> designs = [];
+      if (token != null && token.isNotEmpty) {
+        final layouts = await ApiService.fetchLayouts(token: token);
+        designs = layouts
+            .take(8)
+            .map(
+              (item) => PlannerDesignInfo(
+                id: (item['id'] as num?)?.toInt(),
+                name: (item['name'] ?? 'Untitled').toString(),
+                detail:
+                    'Floors ${item['floors'] ?? 1} - Rooms ${item['roomsCount'] ?? 0}',
+              ),
+            )
+            .toList();
+      } else {
+        final local = await LayoutStorage.loadLayout();
+        if (local != null) {
+          designs = [
+            PlannerDesignInfo(
+              id: null,
+              name: local.name ?? 'Local draft',
+              detail: '${local.rooms.length} rooms - Last edited locally',
+            ),
+          ];
+        }
+      }
+      if (!mounted) return;
+      setState(() => _recentDesigns = designs);
+    } catch (_) {
+      // Non-fatal: recents just stay empty.
+    }
   }
 
   void _openEditor(Object args) {
@@ -51,10 +115,59 @@ class _InputScreenState extends State<InputScreen> {
     }
   }
 
+  Future<void> _openAiPlanner() async {
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (_) => const _AiPlanDialog(),
+    );
+    if (result == null || !mounted) return;
+
+    final program = result['program'];
+    if (program is! Map) return;
+    _buildPlanFromProgram(program);
+  }
+
+  void _buildPlanFromProgram(Map<dynamic, dynamic> program) {
+    final counts = <RoomType, int>{};
+    final rawCounts = program['counts'] is Map
+        ? (program['counts'] as Map).map((k, v) => MapEntry(k.toString(), v))
+        : <String, dynamic>{};
+    for (final type in RoomType.values) {
+      final raw = rawCounts[type.name];
+      counts[type] = raw is num ? raw.toInt().clamp(0, 99) : 0;
+    }
+
+    final planner = AutoPlanner(
+      floors: (program['floors'] as num?)?.toInt() ?? 1,
+      counts: counts,
+      plotWidthFeet: (program['plotWidthFeet'] as num?)?.toDouble() ?? 40,
+      plotDepthFeet: (program['plotDepthFeet'] as num?)?.toDouble() ?? 75,
+      roadSide: _directionFromName(program['roadSide']?.toString()),
+      entranceSide: _directionFromName(program['entranceSide']?.toString()),
+      vastuEnabled: program['vastuEnabled'] != false,
+      includeCorridors: program['includeCorridors'] != false,
+      parkingSpots: (program['parkingSpots'] as num?)?.toInt() ?? 0,
+    );
+    final plan = planner.build();
+    plan['layoutName'] = program['name']?.toString() ?? 'AI Design';
+    plan['aiSummary'] = program['summary']?.toString() ?? '';
+    plan['aiProgram'] = Map<String, dynamic>.from(
+      program.map((k, v) => MapEntry(k.toString(), v)),
+    );
+    _openEditor(plan);
+  }
+
+  PlanDirection _directionFromName(String? name) {
+    return PlanDirection.values.firstWhere(
+      (d) => d.name == name,
+      orElse: () => PlanDirection.north,
+    );
+  }
+
   Future<void> _openAuthDialog({required bool registerMode}) async {
     final result = await showDialog<Map<String, dynamic>>(
       context: context,
-      builder: (_) => _AuthDialog(registerMode: registerMode),
+      builder: (_) => AuthDialog(registerMode: registerMode),
     );
 
     if (result == null) return;
@@ -261,56 +374,7 @@ class _InputScreenState extends State<InputScreen> {
         .toString();
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('RoyalNest Planner'),
-        actions: [
-          if (!_sessionReady)
-            const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 16),
-              child: Center(
-                child: SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              ),
-            )
-          else if (_authToken == null)
-            PopupMenuButton<String>(
-              tooltip: 'Account',
-              onSelected: (value) {
-                if (value == 'login') {
-                  _openAuthDialog(registerMode: false);
-                } else if (value == 'register') {
-                  _openAuthDialog(registerMode: true);
-                }
-              },
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 'login', child: Text('Sign In')),
-                PopupMenuItem(value: 'register', child: Text('Sign Up')),
-              ],
-              icon: const Icon(Icons.account_circle_outlined),
-            )
-          else
-            PopupMenuButton<String>(
-              tooltip: 'Account',
-              onSelected: (value) {
-                if (value == 'logout') {
-                  _logout();
-                }
-              },
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  enabled: false,
-                  value: 'user',
-                  child: Text(userLabel),
-                ),
-                const PopupMenuItem(value: 'logout', child: Text('Logout')),
-              ],
-              icon: const Icon(Icons.verified_user),
-            ),
-        ],
-      ),
+      backgroundColor: Colors.transparent,
       body: Container(
         decoration: BoxDecoration(
           gradient: LinearGradient(
@@ -324,815 +388,725 @@ class _InputScreenState extends State<InputScreen> {
                   ]
                 : const [
                     Color(0xFFF6F1E5),
-                    Color(0xFFECE2CE),
-                    Color(0xFFF6EFE0),
+                    Color(0xFFF1E8D6),
+                    Color(0xFFF7F0E2),
                   ],
           ),
         ),
         child: SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: ListView(
-              physics: const BouncingScrollPhysics(),
-              children: [
-                PlannerHeroCard(
-                  darkMode: isDark,
-                  connected: _authToken != null,
-                ),
-                const SizedBox(height: 16),
-                if (_authToken == null)
-                  TweenAnimationBuilder<double>(
-                    duration: const Duration(milliseconds: 500),
-                    curve: Curves.easeOutCubic,
-                    tween: Tween(begin: 0.96, end: 1),
-                    builder: (_, value, child) => Opacity(
-                      opacity: value.clamp(0, 1),
-                      child: Transform.scale(scale: value, child: child),
-                    ),
-                    child: AuthAccessCard(
-                      darkMode: isDark,
-                      loading: !_sessionReady,
-                      onSignIn: () => _openAuthDialog(registerMode: false),
-                      onSignUp: () => _openAuthDialog(registerMode: true),
-                    ),
-                  )
-                else
-                  PlannerStatusCard(
-                    darkMode: isDark,
-                    connected: true,
-                    userLabel: userLabel,
-                  ),
-                const SizedBox(height: 18),
-                Text(
-                  'Start here',
-                  style: TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w800,
-                    color: isDark
-                        ? const Color(0xFFF0E3C8)
-                        : const Color(0xFF1E2A38),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'Pick a mode and begin.',
-                  style: TextStyle(
-                    fontSize: 12.8,
-                    height: 1.35,
-                    color: isDark
-                        ? const Color(0xFFB7C5D8)
-                        : const Color(0xFF5B6878),
-                  ),
-                ),
-                const SizedBox(height: 14),
-                PlannerActionCard(
-                  icon: Icons.edit_square,
-                  title: 'Blank Canvas',
-                  subtitle: 'Draw it your way.',
-                  tag: 'MANUAL',
-                  darkMode: isDark,
-                  points: const ['Free edit', '1 floor', 'Custom'],
-                  onTap: () => _openEditor({
-                    'floors': 1,
-                    'rooms': <Map<String, dynamic>>[],
-                  }),
-                ),
-                const SizedBox(height: 12),
-                PlannerActionCard(
-                  icon: Icons.auto_awesome,
-                  title: 'Auto Planner',
-                  subtitle: 'Get a quick draft.',
-                  tag: 'SMART',
-                  darkMode: isDark,
-                  points: const ['3 steps', 'Fast draft', 'Easy start'],
-                  onTap: _openCustomPlanner,
-                  highlighted: true,
-                ),
-                const SizedBox(height: 14),
-                PlannerFeatureDeck(darkMode: isDark),
-                const SizedBox(height: 12),
-              ],
-            ),
-          ),
+          bottom: false,
+          child: switch (_tabIndex) {
+            0 => _buildHomeTab(context, isDark, userLabel),
+            1 => _buildDesignsTab(context, isDark, userLabel),
+            2 => _buildAiTab(context, isDark, userLabel),
+            _ => _buildProfileTab(context, isDark, userLabel),
+          },
         ),
+      ),
+      bottomNavigationBar: PlannerBottomNav(
+        darkMode: isDark,
+        selectedIndex: _tabIndex,
+        onSelect: (index) {
+          setState(() => _tabIndex = index);
+          if (index == 1) _refreshRecentDesigns();
+        },
       ),
     );
   }
-}
 
-String _friendlyApiError(Object error) {
-  final raw = error.toString().replaceFirst('Exception: ', '').trim();
-  final match = RegExp(r'"error"\s*:\s*"([^"]+)"').firstMatch(raw);
-  if (match != null) {
-    return match.group(1)!;
-  }
-
-  final lower = raw.toLowerCase();
-  if (lower.contains('request timed out at http://10.0.2.2:8000/api') ||
-      lower.contains('cannot connect to server at http://10.0.2.2:8000/api')) {
-    return 'Backend not reachable. If this is a real Android phone, run the app with API_LAN_BASE_URL pointing to your PC backend.';
-  }
-  if (lower.contains('request timed out') || lower.contains('cannot connect')) {
-    return 'Backend not reachable. Start the backend server and check the API URL.';
-  }
-
-  return raw;
-}
-
-bool _isValidEmail(String value) {
-  return RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(value);
-}
-
-class _AuthDialog extends StatefulWidget {
-  const _AuthDialog({required this.registerMode});
-
-  final bool registerMode;
-
-  @override
-  State<_AuthDialog> createState() => _AuthDialogState();
-}
-
-class _AuthDialogState extends State<_AuthDialog> {
-  final _formKey = GlobalKey<FormState>();
-  final _nameCtrl = TextEditingController();
-  final _emailCtrl = TextEditingController();
-  final _passwordCtrl = TextEditingController();
-  final _confirmPasswordCtrl = TextEditingController();
-
-  late bool _registerMode;
-  bool _rememberMe = true;
-  bool _acceptTerms = true;
-  bool _obscurePassword = true;
-  bool _obscureConfirmPassword = true;
-  bool _loading = false;
-  String? _error;
-  String? _info;
-
-  @override
-  void initState() {
-    super.initState();
-    _registerMode = widget.registerMode;
-  }
-
-  @override
-  void dispose() {
-    _nameCtrl.dispose();
-    _emailCtrl.dispose();
-    _passwordCtrl.dispose();
-    _confirmPasswordCtrl.dispose();
-    super.dispose();
-  }
-
-  void _switchMode(bool registerMode) {
-    if (_registerMode == registerMode) return;
-    setState(() {
-      _registerMode = registerMode;
-      _error = null;
-      _info = null;
-    });
-  }
-
-  Future<void> _openForgotPassword() async {
-    final email = await showDialog<String>(
-      context: context,
-      builder: (_) => _ForgotPasswordDialog(initialEmail: _emailCtrl.text),
-    );
-
-    if (!mounted || email == null) return;
-
-    setState(() {
-      _registerMode = false;
-      _emailCtrl.text = email;
-      _passwordCtrl.clear();
-      _confirmPasswordCtrl.clear();
-      _error = null;
-      _info = 'Password reset complete. Please sign in.';
-    });
-  }
-
-  Future<void> _submit() async {
-    FocusScope.of(context).unfocus();
-    final isValid = _formKey.currentState?.validate() ?? false;
-    if (!isValid) return;
-
-    if (_registerMode && !_acceptTerms) {
-      setState(() => _error = 'Please accept terms to create your account.');
-      return;
-    }
-
-    final name = _nameCtrl.text.trim();
-    final email = _emailCtrl.text.trim();
-    final password = _passwordCtrl.text;
-
-    setState(() {
-      _loading = true;
-      _error = null;
-      _info = null;
-    });
-
-    try {
-      final response = _registerMode
-          ? await ApiService.register(
-              name: name,
-              email: email,
-              password: password,
-            )
-          : await ApiService.login(email: email, password: password);
-
-      if (!mounted) return;
-      Navigator.pop(context, {
-        'token': response['token'],
-        'user': response['user'],
-        'persistSession': _registerMode ? true : _rememberMe,
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _error = _friendlyApiError(e));
-    } finally {
-      if (mounted) {
-        setState(() => _loading = false);
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final title = _registerMode ? 'Create Account' : 'Sign In';
-    final media = MediaQuery.of(context);
-    final dialogWidth = math.min(430.0, media.size.width - 48);
-    final maxContentHeight = math.max(
-      260.0,
-      math.min(620.0, media.size.height - media.viewInsets.bottom - 170),
-    );
-
-    return AlertDialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-      titlePadding: const EdgeInsets.fromLTRB(20, 20, 20, 4),
-      contentPadding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
-      title: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('Account Access'),
-          const SizedBox(height: 12),
-          Row(
+  Widget _buildHomeTab(BuildContext context, bool isDark, String userLabel) {
+    return CustomScrollView(
+      physics: const BouncingScrollPhysics(),
+      slivers: [
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+            child: PlannerHeader(
+              darkMode: isDark,
+              loading: !_sessionReady,
+              signedIn: _authToken != null,
+              userLabel: userLabel,
+              onToggleTheme: () => context.read<ThemeController>().toggle(),
+              onAccount: () {
+                if (_authToken == null) {
+                  _openAuthDialog(registerMode: false);
+                } else {
+                  _logout();
+                }
+              },
+            ),
+          ),
+        ),
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          sliver: SliverList.list(
             children: [
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: _loading ? null : () => _switchMode(false),
-                  style: OutlinedButton.styleFrom(
-                    backgroundColor: !_registerMode
-                        ? Theme.of(
-                            context,
-                          ).colorScheme.primary.withValues(alpha: 0.14)
-                        : null,
-                  ),
-                  child: const Text('Sign In'),
-                ),
+              PlannerHeroCard(
+                darkMode: isDark,
+                connected: _authToken != null,
+                onGenerateAI: () => _openAiPlanner(),
+                onPickMode: (mode) {
+                  switch (mode) {
+                    case 'manual':
+                      _openEditor({
+                        'floors': 1,
+                        'rooms': <Map<String, dynamic>>[],
+                      });
+                    case 'smart':
+                      _openCustomPlanner();
+                    case '3d':
+                      _openEditor({
+                        'floors': 1,
+                        'rooms': <Map<String, dynamic>>[],
+                        'open3d': true,
+                      });
+                  }
+                },
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: _loading ? null : () => _switchMode(true),
-                  style: OutlinedButton.styleFrom(
-                    backgroundColor: _registerMode
-                        ? Theme.of(
-                            context,
-                          ).colorScheme.primary.withValues(alpha: 0.14)
-                        : null,
+              const SizedBox(height: 16),
+              if (_authToken == null)
+                TweenAnimationBuilder<double>(
+                  duration: const Duration(milliseconds: 500),
+                  curve: Curves.easeOutCubic,
+                  tween: Tween(begin: 0.96, end: 1),
+                  builder: (_, value, child) => Opacity(
+                    opacity: value.clamp(0, 1),
+                    child: Transform.scale(scale: value, child: child),
                   ),
-                  child: const Text('Sign Up'),
+                  child: AuthAccessCard(
+                    darkMode: isDark,
+                    loading: !_sessionReady,
+                    onSignIn: () => _openAuthDialog(registerMode: false),
+                    onSignUp: () => _openAuthDialog(registerMode: true),
+                  ),
+                )
+              else
+                PlannerStatusCard(
+                  darkMode: isDark,
+                  connected: true,
+                  userLabel: userLabel,
                 ),
+              const SizedBox(height: 22),
+              RecentDesignsRow(
+                darkMode: isDark,
+                designs: _recentDesigns,
+                onOpen: _openRecentDesign,
+                onNew: () => _openEditor({
+                  'floors': 1,
+                  'rooms': <Map<String, dynamic>>[],
+                }),
+                onViewAll: () => setState(() => _tabIndex = 1),
               ),
+              const SizedBox(height: 30),
+              SectionTitle(
+                title: 'Start your design',
+                subtitle: 'Choose the mode that fits your style',
+                darkMode: isDark,
+              ),
+              const SizedBox(height: 14),
+              PlannerActionCard(
+                icon: Icons.edit_square,
+                title: 'Blank Canvas',
+                subtitle: 'Draw it your way, room by room.',
+                tag: 'MANUAL',
+                step: '01',
+                actionLabel: 'Open',
+                darkMode: isDark,
+                points: const ['Free edit', '1 floor', 'Custom'],
+                onTap: () => _openEditor({
+                  'floors': 1,
+                  'rooms': <Map<String, dynamic>>[],
+                }),
+              ),
+              const SizedBox(height: 14),
+              PlannerActionCard(
+                icon: Icons.auto_awesome,
+                title: 'Auto Planner',
+                subtitle: 'Balanced draft in three quick steps.',
+                tag: 'SMART',
+                step: '02',
+                actionLabel: 'Start',
+                darkMode: isDark,
+                points: const ['3 steps', 'Fast draft', 'Easy start'],
+                onTap: _openCustomPlanner,
+                highlighted: true,
+              ),
+              const SizedBox(height: 14),
+              PlannerActionCard(
+                icon: Icons.auto_fix_high,
+                title: 'AI Designer',
+                subtitle: 'Describe your dream home in words.',
+                tag: 'AI',
+                step: '03',
+                actionLabel: 'Generate',
+                darkMode: isDark,
+                points: const ['Type a prompt', 'Gemini AI', 'Instant plan'],
+                onTap: _openAiPlanner,
+                highlighted: true,
+                premium: true,
+              ),
+              const SizedBox(height: 22),
+              QuickStartSection(darkMode: isDark, onPick: _quickStartPreset),
+              const SizedBox(height: 22),
+              PlannerFeatureDeck(darkMode: isDark),
             ],
           ),
-        ],
-      ),
-      content: SizedBox(
-        width: dialogWidth,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: maxContentHeight),
-          child: Form(
-            key: _formKey,
-            child: GestureDetector(
-              onTap: () => FocusScope.of(context).unfocus(),
-              child: SingleChildScrollView(
-                keyboardDismissBehavior:
-                    ScrollViewKeyboardDismissBehavior.onDrag,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (_registerMode) ...[
-                      TextFormField(
-                        controller: _nameCtrl,
-                        textInputAction: TextInputAction.next,
-                        decoration: const InputDecoration(
-                          labelText: 'Full Name',
-                        ),
-                        validator: (value) {
-                          final name = (value ?? '').trim();
-                          if (name.isEmpty) return 'Name is required';
-                          if (name.length < 2) return 'Name is too short';
-                          return null;
-                        },
-                      ),
-                      const SizedBox(height: 10),
-                    ],
-                    TextFormField(
-                      controller: _emailCtrl,
-                      keyboardType: TextInputType.emailAddress,
-                      textInputAction: TextInputAction.next,
-                      decoration: const InputDecoration(
-                        labelText: 'Email Address',
-                      ),
-                      validator: (value) {
-                        final email = (value ?? '').trim();
-                        if (email.isEmpty) return 'Email is required';
-                        if (!_isValidEmail(email)) return 'Enter a valid email';
-                        return null;
-                      },
-                    ),
-                    const SizedBox(height: 10),
-                    TextFormField(
-                      controller: _passwordCtrl,
-                      obscureText: _obscurePassword,
-                      textInputAction: _registerMode
-                          ? TextInputAction.next
-                          : TextInputAction.done,
-                      decoration: InputDecoration(
-                        labelText: _registerMode
-                            ? 'Create Password'
-                            : 'Password',
-                        suffixIcon: IconButton(
-                          onPressed: () => setState(
-                            () => _obscurePassword = !_obscurePassword,
-                          ),
-                          icon: Icon(
-                            _obscurePassword
-                                ? Icons.visibility_off_outlined
-                                : Icons.visibility_outlined,
-                          ),
-                        ),
-                      ),
-                      validator: (value) {
-                        if ((value ?? '').isEmpty) {
-                          return 'Password is required';
-                        }
-                        if ((value ?? '').length < 6) {
-                          return 'Password must be at least 6 characters';
-                        }
-                        return null;
-                      },
-                    ),
-                    if (_registerMode) ...[
-                      const SizedBox(height: 10),
-                      TextFormField(
-                        controller: _confirmPasswordCtrl,
-                        obscureText: _obscureConfirmPassword,
-                        textInputAction: TextInputAction.done,
-                        decoration: InputDecoration(
-                          labelText: 'Confirm Password',
-                          suffixIcon: IconButton(
-                            onPressed: () => setState(
-                              () => _obscureConfirmPassword =
-                                  !_obscureConfirmPassword,
-                            ),
-                            icon: Icon(
-                              _obscureConfirmPassword
-                                  ? Icons.visibility_off_outlined
-                                  : Icons.visibility_outlined,
-                            ),
-                          ),
-                        ),
-                        validator: (value) {
-                          if ((value ?? '').isEmpty) {
-                            return 'Please confirm password';
-                          }
-                          if (value != _passwordCtrl.text) {
-                            return 'Passwords do not match';
-                          }
-                          return null;
-                        },
-                      ),
-                    ],
-                    const SizedBox(height: 8),
-                    if (_registerMode)
-                      CheckboxListTile(
-                        value: _acceptTerms,
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        onChanged: _loading
-                            ? null
-                            : (value) =>
-                                  setState(() => _acceptTerms = value ?? false),
-                        title: const Text(
-                          'I agree to create an account with these details',
-                          style: TextStyle(fontSize: 12.5),
-                        ),
-                        controlAffinity: ListTileControlAffinity.leading,
-                      )
-                    else ...[
-                      CheckboxListTile(
-                        value: _rememberMe,
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        onChanged: _loading
-                            ? null
-                            : (value) =>
-                                  setState(() => _rememberMe = value ?? true),
-                        title: const Text(
-                          'Remember me on this device',
-                          style: TextStyle(fontSize: 12.5),
-                        ),
-                        controlAffinity: ListTileControlAffinity.leading,
-                      ),
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: TextButton(
-                          onPressed: _loading ? null : _openForgotPassword,
-                          child: const Text('Forgot password?'),
-                        ),
-                      ),
-                    ],
-                    if (_info != null) ...[
-                      const SizedBox(height: 6),
-                      Text(
-                        _info!,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: Theme.of(context).colorScheme.secondary,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                    if (_error != null) ...[
-                      const SizedBox(height: 6),
-                      Text(
-                        _error!,
-                        style: const TextStyle(
-                          color: Color(0xFFB42318),
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
+        ),
+        SliverPadding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.paddingOf(context).bottom + 96,
           ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: _loading ? null : () => Navigator.pop(context),
-          child: const Text('Cancel'),
-        ),
-        ElevatedButton(
-          onPressed: _loading ? null : _submit,
-          child: Text(_loading ? 'Please wait...' : title),
+          sliver: const SliverToBoxAdapter(child: SizedBox.shrink()),
         ),
       ],
     );
   }
-}
 
-class _ForgotPasswordDialog extends StatefulWidget {
-  const _ForgotPasswordDialog({required this.initialEmail});
-
-  final String initialEmail;
-
-  @override
-  State<_ForgotPasswordDialog> createState() => _ForgotPasswordDialogState();
-}
-
-class _ForgotPasswordDialogState extends State<_ForgotPasswordDialog> {
-  final _formKey = GlobalKey<FormState>();
-  late final TextEditingController _emailCtrl = TextEditingController(
-    text: widget.initialEmail.trim(),
-  );
-  final _otpCtrl = TextEditingController();
-  final _newPasswordCtrl = TextEditingController();
-  final _confirmPasswordCtrl = TextEditingController();
-
-  bool _loading = false;
-  bool _otpSent = false;
-  bool _otpVerified = false;
-  bool _obscureNewPassword = true;
-  bool _obscureConfirmPassword = true;
-  String? _error;
-  String? _info;
-  String? _resetToken;
-
-  @override
-  void dispose() {
-    _emailCtrl.dispose();
-    _otpCtrl.dispose();
-    _newPasswordCtrl.dispose();
-    _confirmPasswordCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _sendOtp() async {
-    FocusScope.of(context).unfocus();
-    final isValid = _formKey.currentState?.validate() ?? false;
-    if (!isValid) return;
-
-    setState(() {
-      _loading = true;
-      _error = null;
-      _info = null;
-    });
-
-    try {
-      final result = await ApiService.sendForgotPasswordOtp(
-        email: _emailCtrl.text.trim(),
-      );
-      if (!mounted) return;
-      setState(() {
-        _otpSent = true;
-        _otpVerified = false;
-        _resetToken = null;
-        _otpCtrl.clear();
-        _newPasswordCtrl.clear();
-        _confirmPasswordCtrl.clear();
-        _info = (result['message'] ?? 'OTP sent. Check your email.').toString();
+  Future<void> _openRecentDesign(int index) async {
+    if (index < 0 || index >= _recentDesigns.length) return;
+    final design = _recentDesigns[index];
+    if (design.id != null) {
+      final token = _authToken;
+      if (token == null) return;
+      try {
+        final payload = await ApiService.fetchLayoutById(
+          design.id!,
+          token: token,
+        );
+        if (!mounted) return;
+        _openEditor({
+          'floors': (payload['floors'] as num?)?.toInt() ?? 1,
+          'rooms': payload['rooms'] as List<dynamic>? ?? const [],
+          'structures': payload['structures'] as List<dynamic>? ?? const [],
+          'layoutId': design.id,
+          'layoutName': (payload['name'] ?? design.name).toString(),
+        });
+      } catch (_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not load that design.')),
+        );
+      }
+    } else {
+      final local = await LayoutStorage.loadLayout();
+      if (local == null || !mounted) return;
+      var maxFloor = 1;
+      for (final floor in local.floorLevels) {
+        if (floor > maxFloor) maxFloor = floor;
+      }
+      _openEditor({
+        'floors': maxFloor,
+        'rooms': local.rooms.map((room) => room.toJson()).toList(),
+        'structures': local.structures
+            .map((structure) => structure.toJson())
+            .toList(),
+        'layoutName': local.name ?? 'Local draft',
+        'open3d': false,
       });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _error = _friendlyApiError(e));
-    } finally {
-      if (mounted) {
-        setState(() => _loading = false);
-      }
     }
   }
 
-  Future<void> _verifyOtp() async {
-    FocusScope.of(context).unfocus();
-    final isValid = _formKey.currentState?.validate() ?? false;
-    if (!isValid) return;
+  void _quickStartPreset(String label) {
+    final counts = <RoomType, int>{
+      RoomType.bedroom: 3,
+      RoomType.bathroom: 2,
+      RoomType.kitchen: 1,
+      RoomType.living: 1,
+      RoomType.dining: 1,
+      RoomType.studyRoom: 1,
+      RoomType.utility: 1,
+      RoomType.balcony: 1,
+      RoomType.stairs: 1,
+      RoomType.poojaRoom: 1,
+    };
+    var floors = 1;
+    var width = 40.0;
+    var depth = 75.0;
+    final vastu = label.contains('Vastu');
 
-    setState(() {
-      _loading = true;
-      _error = null;
-      _info = null;
-    });
-
-    try {
-      final result = await ApiService.verifyForgotPasswordOtp(
-        email: _emailCtrl.text.trim(),
-        otp: _otpCtrl.text.trim(),
-      );
-      if (!mounted) return;
-      setState(() {
-        _otpVerified = true;
-        _resetToken = (result['resetToken'] ?? '').toString();
-        _info = (result['message'] ?? 'OTP verified. Set a new password.')
-            .toString();
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _error = _friendlyApiError(e));
-    } finally {
-      if (mounted) {
-        setState(() => _loading = false);
-      }
+    switch (label) {
+      case '2 BHK':
+        counts
+          ..[RoomType.bedroom] = 2
+          ..[RoomType.kitchen] = 1
+          ..[RoomType.bathroom] = 2
+          ..[RoomType.living] = 1
+          ..[RoomType.dining] = 1
+          ..[RoomType.balcony] = 1;
+        width = 32;
+        depth = 55;
+      case '3 BHK':
+        counts
+          ..[RoomType.bedroom] = 3
+          ..[RoomType.kidsRoom] = 1
+          ..[RoomType.bathroom] = 2
+          ..[RoomType.kitchen] = 1
+          ..[RoomType.living] = 1
+          ..[RoomType.dining] = 1
+          ..[RoomType.studyRoom] = 1
+          ..[RoomType.balcony] = 1;
+        width = 40;
+        depth = 75;
+      case 'Villa':
+        counts
+          ..[RoomType.bedroom] = 3
+          ..[RoomType.guestRoom] = 1
+          ..[RoomType.bathroom] = 3
+          ..[RoomType.living] = 1
+          ..[RoomType.kitchen] = 1
+          ..[RoomType.dining] = 1
+          ..[RoomType.balcony] = 2
+          ..[RoomType.utility] = 1
+          ..[RoomType.storeRoom] = 1
+          ..[RoomType.garage] = 1;
+        floors = 2;
+        width = 50;
+        depth = 80;
+      case 'Modern':
+        counts
+          ..[RoomType.bedroom] = 3
+          ..[RoomType.bathroom] = 3
+          ..[RoomType.living] = 1
+          ..[RoomType.kitchen] = 1
+          ..[RoomType.dining] = 1
+          ..[RoomType.office] = 1
+          ..[RoomType.balcony] = 1
+          ..[RoomType.utility] = 1
+          ..[RoomType.garage] = 1;
+        floors = 2;
+        width = 45;
+        depth = 70;
+      case 'Duplex':
+        counts
+          ..[RoomType.bedroom] = 4
+          ..[RoomType.bathroom] = 3
+          ..[RoomType.living] = 1
+          ..[RoomType.kitchen] = 1
+          ..[RoomType.dining] = 1
+          ..[RoomType.balcony] = 2
+          ..[RoomType.stairs] = 1;
+        floors = 2;
+        width = 50;
+        depth = 80;
     }
-  }
 
-  Future<void> _resetPassword() async {
-    FocusScope.of(context).unfocus();
-    final isValid = _formKey.currentState?.validate() ?? false;
-    if (!isValid) return;
-    if (_resetToken == null) {
-      setState(() => _error = 'Verify OTP first');
-      return;
-    }
-
-    setState(() {
-      _loading = true;
-      _error = null;
-      _info = null;
-    });
-
-    try {
-      await ApiService.resetForgotPassword(
-        email: _emailCtrl.text.trim(),
-        resetToken: _resetToken!,
-        newPassword: _newPasswordCtrl.text,
-      );
-      if (!mounted) return;
-      Navigator.pop(context, _emailCtrl.text.trim());
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _error = _friendlyApiError(e));
-    } finally {
-      if (mounted) {
-        setState(() => _loading = false);
-      }
-    }
-  }
-
-  void _resetFlow() {
-    setState(() {
-      _otpSent = false;
-      _otpVerified = false;
-      _resetToken = null;
-      _error = null;
-      _info = null;
-      _otpCtrl.clear();
-      _newPasswordCtrl.clear();
-      _confirmPasswordCtrl.clear();
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final media = MediaQuery.of(context);
-    final dialogWidth = math.min(430.0, media.size.width - 48);
-    final maxContentHeight = math.max(
-      240.0,
-      math.min(560.0, media.size.height - media.viewInsets.bottom - 170),
+    final planner = AutoPlanner(
+      floors: floors,
+      counts: counts,
+      plotWidthFeet: width,
+      plotDepthFeet: depth,
+      vastuEnabled: vastu,
+      includeCorridors: true,
+      parkingSpots: counts[RoomType.garage] ?? 0,
     );
+    final plan = planner.build();
+    plan['layoutName'] = label;
+    _openEditor(plan);
+  }
 
-    return AlertDialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-      title: const Text('Forgot Password'),
-      content: SizedBox(
-        width: dialogWidth,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: maxContentHeight),
-          child: Form(
-            key: _formKey,
-            child: GestureDetector(
-              onTap: () => FocusScope.of(context).unfocus(),
-              child: SingleChildScrollView(
-                keyboardDismissBehavior:
-                    ScrollViewKeyboardDismissBehavior.onDrag,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        'First verify your email, then set a new password',
-                        style: TextStyle(fontSize: 12.5),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextFormField(
-                      controller: _emailCtrl,
-                      readOnly: _otpSent,
-                      keyboardType: TextInputType.emailAddress,
-                      textInputAction: _otpSent
-                          ? TextInputAction.next
-                          : TextInputAction.next,
-                      decoration: const InputDecoration(
-                        labelText: 'Email Address',
-                      ),
-                      validator: (value) {
-                        final email = (value ?? '').trim();
-                        if (email.isEmpty) return 'Email is required';
-                        if (!_isValidEmail(email)) return 'Enter a valid email';
-                        return null;
-                      },
-                    ),
-                    if (_otpSent) ...[
-                      const SizedBox(height: 10),
-                      TextFormField(
-                        controller: _otpCtrl,
-                        readOnly: _otpVerified,
-                        keyboardType: TextInputType.number,
-                        textInputAction: _otpVerified
-                            ? TextInputAction.next
-                            : TextInputAction.done,
-                        decoration: const InputDecoration(
-                          labelText: 'Email OTP',
-                          hintText: 'Enter 6-digit code',
-                        ),
-                        validator: (value) {
-                          if (!_otpSent) return null;
-                          final otp = (value ?? '').trim();
-                          if (otp.isEmpty) return 'OTP is required';
-                          if (!RegExp(r'^\d{6}$').hasMatch(otp)) {
-                            return 'Enter a valid 6-digit OTP';
-                          }
-                          return null;
-                        },
-                      ),
-                    ],
-                    if (_otpVerified) ...[
-                      const SizedBox(height: 10),
-                      TextFormField(
-                        controller: _newPasswordCtrl,
-                        obscureText: _obscureNewPassword,
-                        textInputAction: TextInputAction.next,
-                        decoration: InputDecoration(
-                          labelText: 'New Password',
-                          suffixIcon: IconButton(
-                            onPressed: () => setState(
-                              () =>
-                                  _obscureNewPassword = !_obscureNewPassword,
-                            ),
-                            icon: Icon(
-                              _obscureNewPassword
-                                  ? Icons.visibility_off_outlined
-                                  : Icons.visibility_outlined,
-                            ),
-                          ),
-                        ),
-                        validator: (value) {
-                          if (!_otpVerified) return null;
-                          if ((value ?? '').isEmpty) {
-                            return 'New password is required';
-                          }
-                          if ((value ?? '').length < 6) {
-                            return 'Password must be at least 6 characters';
-                          }
-                          return null;
-                        },
-                      ),
-                      const SizedBox(height: 10),
-                      TextFormField(
-                        controller: _confirmPasswordCtrl,
-                        obscureText: _obscureConfirmPassword,
-                        textInputAction: TextInputAction.done,
-                        decoration: InputDecoration(
-                          labelText: 'Confirm New Password',
-                          suffixIcon: IconButton(
-                            onPressed: () => setState(
-                              () => _obscureConfirmPassword =
-                                  !_obscureConfirmPassword,
-                            ),
-                            icon: Icon(
-                              _obscureConfirmPassword
-                                  ? Icons.visibility_off_outlined
-                                  : Icons.visibility_outlined,
-                            ),
-                          ),
-                        ),
-                        validator: (value) {
-                          if (!_otpVerified) return null;
-                          if ((value ?? '').isEmpty) {
-                            return 'Please confirm your password';
-                          }
-                          if (value != _newPasswordCtrl.text) {
-                            return 'Passwords do not match';
-                          }
-                          return null;
-                        },
-                      ),
-                    ],
-                    if (_info != null) ...[
-                      const SizedBox(height: 10),
-                      Text(
-                        _info!,
-                        style: const TextStyle(
-                          color: Color(0xFF0A7A3E),
-                          fontSize: 12.5,
-                        ),
-                      ),
-                    ],
-                    if (_error != null) ...[
-                      const SizedBox(height: 10),
-                      Text(
-                        _error!,
-                        style: const TextStyle(
-                          color: Color(0xFFB42318),
-                          fontSize: 12.5,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
+  Widget _buildDesignsTab(BuildContext context, bool isDark, String userLabel) {
+    final designs = _recentDesigns;
+    final titleColor = isDark ? kTitleDark : kTitleLight;
+    final subColor = isDark ? kSubDark : kSubLight;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 32),
+      children: [
+        Text(
+          'My Designs',
+          style: TextStyle(
+            fontSize: 24,
+            fontWeight: FontWeight.w800,
+            color: titleColor,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Your saved layouts, ready to reopen.',
+          style: TextStyle(fontSize: 13, color: subColor),
+        ),
+        const SizedBox(height: 20),
+        if (designs.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(28),
+            decoration: BoxDecoration(
+              color: isDark
+                  ? kCardSurfaceDark.withValues(alpha: 0.7)
+                  : Colors.white.withValues(alpha: 0.6),
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(
+                color: isDark ? kCardBorderDark : kCardBorderLight,
               ),
             ),
+            child: Column(
+              children: [
+                const Icon(Icons.folder_open_outlined, size: 44),
+                const SizedBox(height: 12),
+                Text(
+                  'No designs yet',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: titleColor,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Create a plan and it will show up here.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12.6, color: subColor),
+                ),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  onPressed: () => _openEditor({
+                    'floors': 1,
+                    'rooms': <Map<String, dynamic>>[],
+                  }),
+                  icon: const Icon(Icons.add_rounded),
+                  label: const Text('New design'),
+                ),
+              ],
+            ),
+          )
+        else
+          ...designs.asMap().entries.map(
+            (entry) => _DesignListTile(
+              darkMode: isDark,
+              design: entry.value,
+              index: entry.key,
+              onOpen: () => _openRecentDesign(entry.key),
+            ),
+          ),
+        const SizedBox(height: 16),
+        if (_authToken == null)
+          OutlinedButton.icon(
+            onPressed: () => _openAuthDialog(registerMode: false),
+            icon: const Icon(Icons.cloud_upload_outlined),
+            label: const Text('Sign in to sync to the cloud'),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildAiTab(BuildContext context, bool isDark, String userLabel) {
+    final titleColor = isDark ? kTitleDark : kTitleLight;
+    final subColor = isDark ? kSubDark : kSubLight;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 32),
+      children: [
+        Text(
+          'AI Designer',
+          style: TextStyle(
+            fontSize: 24,
+            fontWeight: FontWeight.w800,
+            color: titleColor,
           ),
         ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: _loading ? null : () => Navigator.pop(context),
-          child: const Text('Cancel'),
+        const SizedBox(height: 4),
+        Text(
+          'Powered by Google Gemini',
+          style: TextStyle(fontSize: 13, color: subColor),
         ),
-        if (_otpSent)
-          TextButton(
-            onPressed: _loading ? null : _resetFlow,
-            child: const Text('Start Over'),
+        const SizedBox(height: 20),
+        Container(
+          padding: const EdgeInsets.fromLTRB(18, 18, 18, 26),
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFF1D2C3E), Color(0xFF0D141D)],
+            ),
+            borderRadius: BorderRadius.circular(26),
+            border: Border.all(color: const Color(0xFF3D4F68)),
           ),
-        ElevatedButton(
-          onPressed: _loading
-              ? null
-              : (_otpVerified
-                    ? _resetPassword
-                    : (_otpSent ? _verifyOtp : _sendOtp)),
-          child: Text(
-            _loading
-                ? 'Please wait...'
-                : (_otpVerified
-                      ? 'Update Password'
-                      : (_otpSent ? 'Verify OTP' : 'Send OTP')),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Design the\nhome you imagine.',
+                style: TextStyle(
+                  fontSize: 26,
+                  height: 1.1,
+                  fontWeight: FontWeight.w800,
+                  color: Colors.white,
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                'Type what you need and let AI draft a complete floor plan.',
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.4,
+                  color: Color(0xFFC5D1E1),
+                ),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: _aiPromptCtrl,
+                enabled: !_aiLoading,
+                maxLines: 3,
+                minLines: 2,
+                textCapitalization: TextCapitalization.sentences,
+                style: const TextStyle(color: Colors.white),
+                decoration: InputDecoration(
+                  hintText:
+                      'Example: 3 BHK modern villa on a 40x60 plot '
+                      'with car parking and a balcony',
+                  hintStyle: const TextStyle(color: Color(0xFF8fa0b5)),
+                  filled: true,
+                  fillColor: Colors.white.withValues(alpha: 0.07),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: const BorderSide(color: Color(0xFF3C4E66)),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: const BorderSide(color: Color(0xFF3C4E66)),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: _aiExamples
+                    .map(
+                      (example) => ActionChip(
+                        label: Text(
+                          example,
+                          style: const TextStyle(fontSize: 11.4),
+                        ),
+                        onPressed: _aiLoading
+                            ? null
+                            : () {
+                                _aiPromptCtrl.text = example;
+                                setState(() => _aiError = null);
+                              },
+                      ),
+                    )
+                    .toList(),
+              ),
+              if (_aiError != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _aiError!,
+                  style: const TextStyle(
+                    color: Color(0xFFF28B82),
+                    fontSize: 12.5,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 18),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: _aiLoading ? null : _generateAiPrompt,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFFE2C170),
+                    foregroundColor: const Color(0xFF141007),
+                    padding: const EdgeInsets.symmetric(vertical: 15),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(15),
+                    ),
+                    textStyle: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  icon: _aiLoading
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.auto_awesome_rounded, size: 19),
+                  label: Text(_aiLoading ? 'Generating...' : 'Generate design'),
+                ),
+              ),
+            ],
           ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _generateAiPrompt() async {
+    final prompt = _aiPromptCtrl.text.trim();
+    if (prompt.isEmpty) {
+      setState(() => _aiError = 'Describe your dream home first.');
+      return;
+    }
+    setState(() {
+      _aiLoading = true;
+      _aiError = null;
+    });
+    try {
+      final result = await ApiService.generatePlanWithAI(prompt);
+      if (!mounted) return;
+      final program = result['program'];
+      if (program is! Map) {
+        setState(() {
+          _aiLoading = false;
+          _aiError = 'Unexpected response from the AI service.';
+        });
+        return;
+      }
+      setState(() => _aiLoading = false);
+      _buildPlanFromProgram(program);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _aiLoading = false;
+        _aiError = error.toString();
+      });
+    }
+  }
+
+  Widget _buildProfileTab(BuildContext context, bool isDark, String userLabel) {
+    final titleColor = isDark ? kTitleDark : kTitleLight;
+    final subColor = isDark ? kSubDark : kSubLight;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 32),
+      children: [
+        Text(
+          'Profile',
+          style: TextStyle(
+            fontSize: 24,
+            fontWeight: FontWeight.w800,
+            color: titleColor,
+          ),
+        ),
+        const SizedBox(height: 20),
+        Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            gradient: isDark
+                ? const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [kCardSurfaceDark, Color(0xFF151E29)],
+                  )
+                : const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Colors.white, Color(0xFFFDF7EC)],
+                  ),
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(
+              color: isDark ? kCardBorderDark : const Color(0xFFC7B088),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 54,
+                    height: 54,
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [Color(0xFFE2C170), kRoyalGold],
+                      ),
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                    child: Icon(
+                      _authToken == null
+                          ? Icons.person_outline
+                          : Icons.person_rounded,
+                      color: const Color(0xFF141007),
+                      size: 28,
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _authToken == null ? 'Guest' : userLabel,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                            color: titleColor,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          _authToken == null
+                              ? 'Sign in to sync designs across devices.'
+                              : 'Cloud sync enabled',
+                          style: TextStyle(fontSize: 12.4, color: subColor),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              if (_authToken == null)
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: () => _openAuthDialog(registerMode: false),
+                        icon: const Icon(Icons.login, size: 18),
+                        label: const Text('Sign In'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => _openAuthDialog(registerMode: true),
+                        icon: const Icon(Icons.person_add_alt_1, size: 18),
+                        label: const Text('Sign Up'),
+                      ),
+                    ),
+                  ],
+                )
+              else
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: _logout,
+                    icon: const Icon(Icons.logout, size: 18),
+                    label: const Text('Logout'),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        _ProfileMenuTile(
+          icon: Icons.dark_mode_outlined,
+          title: 'Theme',
+          subtitle: 'Light - Dark - System',
+          darkMode: isDark,
+          onTap: () => context.read<ThemeController>().toggle(),
+        ),
+        _ProfileMenuTile(
+          icon: Icons.dns_outlined,
+          title: 'Server settings',
+          subtitle: ApiService.runtimeBaseUrl.trim().isEmpty
+              ? ApiService.baseUrl
+              : ApiService.runtimeBaseUrl,
+          darkMode: isDark,
+          onTap: () => showDialog<void>(
+            context: context,
+            builder: (_) => const ServerSettingsDialog(),
+          ),
+        ),
+        _ProfileMenuTile(
+          icon: Icons.info_outline,
+          title: 'About',
+          subtitle: 'RoyalNest Planner v1.0',
+          darkMode: isDark,
+          onTap: () {},
         ),
       ],
     );
@@ -1154,6 +1128,20 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
   final TextEditingController _balconyPerFloorCtrl = TextEditingController(
     text: '1,1',
   );
+  final TextEditingController _plotWidthCtrl = TextEditingController(
+    text: '40',
+  );
+  final TextEditingController _plotDepthCtrl = TextEditingController(
+    text: '75',
+  );
+  final TextEditingController _parkingCtrl = TextEditingController(text: '1');
+
+  PlanDirection _roadSide = PlanDirection.north;
+  PlanDirection _entranceSide = PlanDirection.north;
+  bool _vastuEnabled = true;
+  bool _includeCorridors = true;
+  bool _preferKitchenDiningAdjacency = true;
+  bool _preferBedroomBathroomAdjacency = true;
 
   late final Map<RoomType, TextEditingController> _countCtrls = {
     RoomType.bedroom: TextEditingController(text: '3'),
@@ -1178,6 +1166,9 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
     _floorsCtrl.dispose();
     _attachedBathCtrl.dispose();
     _balconyPerFloorCtrl.dispose();
+    _plotWidthCtrl.dispose();
+    _plotDepthCtrl.dispose();
+    _parkingCtrl.dispose();
     for (final c in _countCtrls.values) {
       c.dispose();
     }
@@ -1186,45 +1177,6 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
 
   int _countOf(RoomType type) {
     return (int.tryParse(_countCtrls[type]!.text.trim()) ?? 0).clamp(0, 99);
-  }
-
-  int _attachedBathroomCount(int totalBathrooms) {
-    final privateRooms =
-        _countOf(RoomType.bedroom) +
-        _countOf(RoomType.kidsRoom) +
-        _countOf(RoomType.guestRoom);
-    final requested = int.tryParse(_attachedBathCtrl.text.trim()) ?? 0;
-    return requested.clamp(0, math.min(totalBathrooms, privateRooms));
-  }
-
-  List<int> _balconyFloorCounts(int totalFloors, int fallbackTotal) {
-    final raw = _balconyPerFloorCtrl.text.trim();
-    if (raw.isNotEmpty) {
-      final parsed = raw
-          .split(RegExp(r'[, ]+'))
-          .where((e) => e.trim().isNotEmpty)
-          .map((e) => int.tryParse(e.trim()) ?? 0)
-          .map((e) => e.clamp(0, 99))
-          .toList();
-      if (parsed.isNotEmpty) {
-        final counts = List<int>.filled(totalFloors, 0);
-        for (int i = 0; i < totalFloors && i < parsed.length; i++) {
-          counts[i] = parsed[i];
-        }
-        return counts;
-      }
-    }
-
-    final counts = List<int>.filled(totalFloors, 0);
-    var remaining = fallbackTotal;
-    var floor = totalFloors - 1;
-    while (remaining > 0 && totalFloors > 0) {
-      counts[floor] += 1;
-      remaining--;
-      floor--;
-      if (floor < 0) floor = totalFloors - 1;
-    }
-    return counts;
   }
 
   void _applyRecommendedCounts() {
@@ -1248,1898 +1200,15 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
     _countCtrls[RoomType.balcony]!.text = upper ? '$floors' : '0';
     _balconyPerFloorCtrl.text = upper ? '1,1' : '1';
     _countCtrls[RoomType.garage]!.text = '0';
-  }
-
-  int _pickFloorForType(RoomType type, int totalFloors, List<int> load) {
-    int minLoadIndex(List<int> indices) {
-      var best = indices.first;
-      for (final i in indices) {
-        if (load[i] < load[best]) best = i;
-      }
-      return best;
-    }
-
-    if (type == RoomType.living ||
-        type == RoomType.kitchen ||
-        type == RoomType.dining ||
-        type == RoomType.garage ||
-        type == RoomType.poojaRoom) {
-      return 0;
-    }
-
-    if (type == RoomType.balcony) {
-      return totalFloors - 1;
-    }
-
-    if (totalFloors > 1 &&
-        (type == RoomType.bedroom ||
-            type == RoomType.kidsRoom ||
-            type == RoomType.studyRoom ||
-            type == RoomType.office ||
-            type == RoomType.guestRoom)) {
-      return minLoadIndex(List.generate(totalFloors - 1, (i) => i + 1));
-    }
-
-    return minLoadIndex(List.generate(totalFloors, (i) => i));
-  }
-
-  Size _defaultFt(RoomType type) {
-    switch (type) {
-      case RoomType.living:
-        return const Size(16, 12);
-      case RoomType.kitchen:
-        return const Size(10, 8);
-      case RoomType.bathroom:
-        return const Size(8, 7);
-      case RoomType.bedroom:
-        return const Size(12, 10);
-      case RoomType.dining:
-        return const Size(11, 10);
-      case RoomType.guestRoom:
-      case RoomType.kidsRoom:
-        return const Size(11, 10);
-      case RoomType.studyRoom:
-      case RoomType.office:
-        return const Size(10, 9);
-      case RoomType.poojaRoom:
-        return const Size(7, 7);
-      case RoomType.balcony:
-        return const Size(10, 6);
-      case RoomType.utility:
-      case RoomType.storeRoom:
-        return const Size(8, 6);
-      case RoomType.garage:
-        return const Size(18, 11);
-      case RoomType.stairs:
-        return const Size(9, 6);
-      case RoomType.other:
-        return const Size(12, 10);
-    }
-  }
-
-  int get _primaryBedroomCount =>
-      _countOf(RoomType.bedroom) +
-      _countOf(RoomType.guestRoom) +
-      _countOf(RoomType.kidsRoom);
-
-  String? _templateKindFor(int totalFloors) {
-    if (totalFloors != 1) return null;
-
-    if (_countOf(RoomType.living) == 1 &&
-        _countOf(RoomType.kitchen) == 1 &&
-        _countOf(RoomType.bathroom) == 1 &&
-        _primaryBedroomCount == 1 &&
-        _countOf(RoomType.dining) == 0 &&
-        _countOf(RoomType.studyRoom) == 0 &&
-        _countOf(RoomType.office) == 0 &&
-        _countOf(RoomType.poojaRoom) == 0 &&
-        _countOf(RoomType.utility) == 0 &&
-        _countOf(RoomType.storeRoom) == 0 &&
-        _countOf(RoomType.garage) == 0 &&
-        _countOf(RoomType.stairs) == 0 &&
-        _countOf(RoomType.balcony) == 0) {
-      return '1bhk';
-    }
-
-    if (_countOf(RoomType.living) == 1 &&
-        _countOf(RoomType.kitchen) == 1 &&
-        _countOf(RoomType.bathroom) == 1 &&
-        _primaryBedroomCount == 2 &&
-        _countOf(RoomType.dining) == 0 &&
-        _countOf(RoomType.studyRoom) == 0 &&
-        _countOf(RoomType.office) == 0 &&
-        _countOf(RoomType.poojaRoom) == 0 &&
-        _countOf(RoomType.utility) == 0 &&
-        _countOf(RoomType.storeRoom) == 0 &&
-        _countOf(RoomType.garage) == 0 &&
-        _countOf(RoomType.stairs) == 0 &&
-        _countOf(RoomType.balcony) == 0) {
-      return '2bhk';
-    }
-
-    if (_countOf(RoomType.living) == 1 &&
-        _countOf(RoomType.kitchen) == 1 &&
-        _countOf(RoomType.bathroom) == 2 &&
-        _primaryBedroomCount == 3 &&
-        _countOf(RoomType.dining) == 0 &&
-        _countOf(RoomType.studyRoom) == 0 &&
-        _countOf(RoomType.office) == 0 &&
-        _countOf(RoomType.poojaRoom) == 0 &&
-        _countOf(RoomType.utility) == 0 &&
-        _countOf(RoomType.storeRoom) == 0 &&
-        _countOf(RoomType.garage) == 0 &&
-        _countOf(RoomType.stairs) == 0 &&
-        _countOf(RoomType.balcony) == 0) {
-      return '3bhk';
-    }
-
-    if (_countOf(RoomType.living) == 1 &&
-        _countOf(RoomType.kitchen) == 1 &&
-        _countOf(RoomType.bathroom) == 2 &&
-        _primaryBedroomCount == 4 &&
-        _countOf(RoomType.utility) == 1 &&
-        _countOf(RoomType.dining) == 0 &&
-        _countOf(RoomType.studyRoom) == 0 &&
-        _countOf(RoomType.office) == 0 &&
-        _countOf(RoomType.poojaRoom) == 0 &&
-        _countOf(RoomType.storeRoom) == 0 &&
-        _countOf(RoomType.garage) == 0 &&
-        _countOf(RoomType.stairs) == 0 &&
-        _countOf(RoomType.balcony) == 0) {
-      return '4bhk';
-    }
-
-    return null;
-  }
-
-  Map<String, dynamic>? _buildPercentTemplatePlan(int totalFloors) {
-    final kind = _templateKindFor(totalFloors);
-    if (kind == null) return null;
-
-    const canvasX = 20.0;
-    const canvasY = 20.0;
-    const canvasWidth = 320.0;
-    const canvasHeight = 600.0;
-
-    Rect rectPct(double x, double y, double w, double h) {
-      return Rect.fromLTWH(
-        canvasX + (x / 100) * canvasWidth,
-        canvasY + (y / 100) * canvasHeight,
-        (w / 100) * canvasWidth,
-        (h / 100) * canvasHeight,
-      );
-    }
-
-    Map<String, dynamic> roomFromPct({
-      required String name,
-      required RoomType type,
-      required double x,
-      required double y,
-      required double w,
-      required double h,
-    }) {
-      final rect = rectPct(x, y, w, h);
-      return {
-        'name': name,
-        'type': type.name,
-        'x': rect.left,
-        'y': rect.top,
-        'width': rect.width,
-        'height': rect.height,
-        'floor': 0,
-      };
-    }
-
-    Map<String, dynamic> structureFromPct({
-      required String type,
-      required double x,
-      required double y,
-      required double w,
-      required double h,
-      double rotation = 0,
-    }) {
-      final rect = rectPct(x, y, w, h);
-      return {
-        'type': type,
-        'x': rect.left,
-        'y': rect.top,
-        'width': rect.width,
-        'height': rect.height,
-        'rotation': rotation,
-        'floor': 0,
-      };
-    }
-
-    late final List<Map<String, dynamic>> rooms;
-    late final List<Map<String, dynamic>> structures;
-
-    switch (kind) {
-      case '1bhk':
-        rooms = [
-          roomFromPct(
-            name: 'Living Room',
-            type: RoomType.living,
-            x: 0,
-            y: 0,
-            w: 55,
-            h: 45,
-          ),
-          roomFromPct(
-            name: 'Kitchen',
-            type: RoomType.kitchen,
-            x: 55,
-            y: 0,
-            w: 45,
-            h: 45,
-          ),
-          roomFromPct(
-            name: 'Bedroom',
-            type: RoomType.bedroom,
-            x: 0,
-            y: 45,
-            w: 55,
-            h: 40,
-          ),
-          roomFromPct(
-            name: 'Bathroom',
-            type: RoomType.bathroom,
-            x: 55,
-            y: 45,
-            w: 45,
-            h: 40,
-          ),
-        ];
-        structures = [
-          structureFromPct(type: 'door', x: 44, y: 88, w: 12, h: 6),
-          structureFromPct(type: 'window', x: 10, y: 0, w: 10, h: 2),
-          structureFromPct(type: 'window', x: 65, y: 0, w: 10, h: 2),
-          structureFromPct(
-            type: 'window',
-            x: 0,
-            y: 55,
-            w: 2,
-            h: 10,
-            rotation: math.pi / 2,
-          ),
-        ];
-        break;
-      case '2bhk':
-        rooms = [
-          roomFromPct(
-            name: 'Living Room',
-            type: RoomType.living,
-            x: 0,
-            y: 0,
-            w: 100,
-            h: 30,
-          ),
-          roomFromPct(
-            name: 'Bedroom 1',
-            type: RoomType.bedroom,
-            x: 0,
-            y: 30,
-            w: 50,
-            h: 35,
-          ),
-          roomFromPct(
-            name: 'Bedroom 2',
-            type: RoomType.bedroom,
-            x: 50,
-            y: 30,
-            w: 50,
-            h: 35,
-          ),
-          roomFromPct(
-            name: 'Kitchen',
-            type: RoomType.kitchen,
-            x: 0,
-            y: 65,
-            w: 50,
-            h: 25,
-          ),
-          roomFromPct(
-            name: 'Bathroom',
-            type: RoomType.bathroom,
-            x: 50,
-            y: 65,
-            w: 50,
-            h: 25,
-          ),
-        ];
-        structures = [
-          structureFromPct(type: 'door', x: 44, y: 92, w: 12, h: 5),
-          structureFromPct(type: 'window', x: 15, y: 0, w: 12, h: 2),
-          structureFromPct(type: 'window', x: 65, y: 0, w: 12, h: 2),
-          structureFromPct(
-            type: 'window',
-            x: 0,
-            y: 40,
-            w: 2,
-            h: 10,
-            rotation: math.pi / 2,
-          ),
-          structureFromPct(
-            type: 'window',
-            x: 98,
-            y: 40,
-            w: 2,
-            h: 10,
-            rotation: math.pi / 2,
-          ),
-        ];
-        break;
-      case '3bhk':
-        rooms = [
-          roomFromPct(
-            name: 'Living Room',
-            type: RoomType.living,
-            x: 0,
-            y: 0,
-            w: 60,
-            h: 35,
-          ),
-          roomFromPct(
-            name: 'Kitchen',
-            type: RoomType.kitchen,
-            x: 60,
-            y: 0,
-            w: 40,
-            h: 35,
-          ),
-          roomFromPct(
-            name: 'Bedroom 1',
-            type: RoomType.bedroom,
-            x: 0,
-            y: 35,
-            w: 33,
-            h: 35,
-          ),
-          roomFromPct(
-            name: 'Bedroom 2',
-            type: RoomType.bedroom,
-            x: 33,
-            y: 35,
-            w: 34,
-            h: 35,
-          ),
-          roomFromPct(
-            name: 'Bedroom 3',
-            type: RoomType.bedroom,
-            x: 67,
-            y: 35,
-            w: 33,
-            h: 35,
-          ),
-          roomFromPct(
-            name: 'Bathroom 1',
-            type: RoomType.bathroom,
-            x: 0,
-            y: 70,
-            w: 50,
-            h: 20,
-          ),
-          roomFromPct(
-            name: 'Bathroom 2',
-            type: RoomType.bathroom,
-            x: 50,
-            y: 70,
-            w: 50,
-            h: 20,
-          ),
-        ];
-        structures = [
-          structureFromPct(type: 'door', x: 44, y: 92, w: 12, h: 5),
-          structureFromPct(type: 'window', x: 10, y: 0, w: 12, h: 2),
-          structureFromPct(type: 'window', x: 68, y: 0, w: 10, h: 2),
-          structureFromPct(
-            type: 'window',
-            x: 0,
-            y: 45,
-            w: 2,
-            h: 10,
-            rotation: math.pi / 2,
-          ),
-          structureFromPct(
-            type: 'window',
-            x: 98,
-            y: 45,
-            w: 2,
-            h: 10,
-            rotation: math.pi / 2,
-          ),
-          structureFromPct(
-            type: 'window',
-            x: 0,
-            y: 75,
-            w: 2,
-            h: 8,
-            rotation: math.pi / 2,
-          ),
-        ];
-        break;
-      case '4bhk':
-        rooms = [
-          roomFromPct(
-            name: 'Living Room',
-            type: RoomType.living,
-            x: 0,
-            y: 0,
-            w: 60,
-            h: 30,
-          ),
-          roomFromPct(
-            name: 'Kitchen',
-            type: RoomType.kitchen,
-            x: 60,
-            y: 0,
-            w: 40,
-            h: 30,
-          ),
-          roomFromPct(
-            name: 'Master Bedroom',
-            type: RoomType.bedroom,
-            x: 0,
-            y: 30,
-            w: 50,
-            h: 28,
-          ),
-          roomFromPct(
-            name: 'Bedroom 2',
-            type: RoomType.bedroom,
-            x: 50,
-            y: 30,
-            w: 50,
-            h: 28,
-          ),
-          roomFromPct(
-            name: 'Bedroom 3',
-            type: RoomType.bedroom,
-            x: 0,
-            y: 58,
-            w: 50,
-            h: 24,
-          ),
-          roomFromPct(
-            name: 'Bedroom 4',
-            type: RoomType.bedroom,
-            x: 50,
-            y: 58,
-            w: 50,
-            h: 24,
-          ),
-          roomFromPct(
-            name: 'Bathroom 1',
-            type: RoomType.bathroom,
-            x: 0,
-            y: 82,
-            w: 34,
-            h: 11,
-          ),
-          roomFromPct(
-            name: 'Bathroom 2',
-            type: RoomType.bathroom,
-            x: 34,
-            y: 82,
-            w: 33,
-            h: 11,
-          ),
-          roomFromPct(
-            name: 'Utility',
-            type: RoomType.utility,
-            x: 67,
-            y: 82,
-            w: 33,
-            h: 11,
-          ),
-        ];
-        structures = [
-          structureFromPct(type: 'door', x: 44, y: 94, w: 12, h: 5),
-          structureFromPct(type: 'window', x: 10, y: 0, w: 12, h: 2),
-          structureFromPct(type: 'window', x: 68, y: 0, w: 10, h: 2),
-          structureFromPct(
-            type: 'window',
-            x: 0,
-            y: 35,
-            w: 2,
-            h: 10,
-            rotation: math.pi / 2,
-          ),
-          structureFromPct(
-            type: 'window',
-            x: 98,
-            y: 35,
-            w: 2,
-            h: 10,
-            rotation: math.pi / 2,
-          ),
-          structureFromPct(
-            type: 'window',
-            x: 0,
-            y: 65,
-            w: 2,
-            h: 10,
-            rotation: math.pi / 2,
-          ),
-          structureFromPct(
-            type: 'window',
-            x: 98,
-            y: 65,
-            w: 2,
-            h: 10,
-            rotation: math.pi / 2,
-          ),
-        ];
-        break;
-      default:
-        return null;
-    }
-
-    return {
-      'floors': 1,
-      'rooms': rooms,
-      'structures': structures,
-      'templateKind': kind,
-    };
-  }
-
-  List<Map<String, dynamic>> _buildRooms(int totalFloors) {
-    final load = List<int>.filled(totalFloors, 0);
-    final rooms = <Map<String, dynamic>>[];
-    final stairCount = _countOf(RoomType.stairs);
-    final hasLinkedStairs = totalFloors > 1 && stairCount > 0;
-    final stairFt = _defaultFt(RoomType.stairs);
-    final stairW = stairFt.width * 8;
-    final stairH = stairFt.height * 8;
-    final reservedStairX = hasLinkedStairs ? (340.0 - stairW - 6) : 340.0;
-
-    final orderedTypes = [
-      RoomType.living,
-      RoomType.kitchen,
-      RoomType.dining,
-      RoomType.bedroom,
-      RoomType.bathroom,
-      RoomType.guestRoom,
-      RoomType.kidsRoom,
-      RoomType.studyRoom,
-      RoomType.office,
-      RoomType.poojaRoom,
-      RoomType.utility,
-      RoomType.storeRoom,
-      RoomType.garage,
-    ];
-
-    final roomsByFloor = <int, List<Map<String, dynamic>>>{};
-
-    for (final type in orderedTypes) {
-      final count = _countOf(type);
-      for (int i = 0; i < count; i++) {
-        final floor = _pickFloorForType(type, totalFloors, load);
-        final size = _defaultFt(type);
-        load[floor] += 1;
-
-        roomsByFloor.putIfAbsent(floor, () => []);
-        roomsByFloor[floor]!.add({
-          'name': type.label,
-          'type': type.name,
-          'width': size.width,
-          'height': size.height,
-          'floor': floor,
-        });
-      }
-    }
-
-    final balconyCounts = _balconyFloorCounts(
-      totalFloors,
-      _countOf(RoomType.balcony),
-    );
-    final balconySize = _defaultFt(RoomType.balcony);
-    for (int floor = 0; floor < totalFloors; floor++) {
-      final count = balconyCounts[floor];
-      for (int i = 0; i < count; i++) {
-        roomsByFloor.putIfAbsent(floor, () => []);
-        roomsByFloor[floor]!.add({
-          'name': RoomType.balcony.label,
-          'type': RoomType.balcony.name,
-          'width': balconySize.width,
-          'height': balconySize.height,
-          'floor': floor,
-        });
-      }
-    }
-
-    if (hasLinkedStairs) {
-      for (int shaft = 0; shaft < stairCount; shaft++) {
-        final sx = 340.0 - stairW - 6;
-        final sy = 20.0 + shaft * (stairH + 8);
-
-        for (int floor = 0; floor < totalFloors; floor++) {
-          String stairName;
-          if (floor == 0) {
-            stairName = 'Stair C${shaft + 1} UP ${floor + 1}';
-          } else if (floor == totalFloors - 1) {
-            stairName = 'Stair C${shaft + 1} DOWN ${floor - 1}';
-          } else {
-            stairName = 'Stair C${shaft + 1} UP ${floor + 1}';
-          }
-
-          roomsByFloor.putIfAbsent(floor, () => []);
-          roomsByFloor[floor]!.add({
-            'name': stairName,
-            'type': RoomType.stairs.name,
-            'width': stairFt.width,
-            'height': stairFt.height,
-            'floor': floor,
-            'x': sx,
-            'y': sy,
-            'fixedPosition': true,
-            'stairCore': shaft + 1,
-          });
-          load[floor] += 1;
-        }
-      }
-    }
-
-    const startX = 20.0;
-    const startY = 20.0;
-    final maxWidthPx = hasLinkedStairs ? reservedStairX - 2 : 340.0;
-    const maxHeightPx = 620.0;
-    const cell = 20.0;
-    const touchGap = 0.0;
-    const smallGap = touchGap;
-    const walkwayGap = touchGap;
-    int attachedBathroomsRemaining = _attachedBathroomCount(
-      _countOf(RoomType.bathroom),
-    );
-
-    for (int floor = 0; floor < totalFloors; floor++) {
-      final floorItems = roomsByFloor[floor] ?? [];
-      final fixedItems = floorItems
-          .where((i) => i['fixedPosition'] == true)
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList();
-      final dynamicItems = floorItems
-          .where((i) => i['fixedPosition'] != true)
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList();
-
-      final needsCorridor = dynamicItems.length >= 6;
-      if (needsCorridor) {
-        final corridorWidthFt = 5.0;
-        final corridorHeightFt = 22.0;
-        final corridorW = corridorWidthFt * 8;
-        final corridorX = startX + ((maxWidthPx - startX - corridorW) / 2);
-        final corridorY = startY + 120;
-        fixedItems.add({
-          'name': 'Corridor',
-          'customName': 'Corridor',
-          'type': RoomType.other.name,
-          'width': corridorWidthFt,
-          'height': corridorHeightFt,
-          'floor': floor,
-          'x': corridorX,
-          'y': corridorY,
-          'fixedPosition': true,
-          'isCorridor': true,
-        });
-      }
-
-      final occupied = <Rect>[];
-      final floorPlaced = <Map<String, dynamic>>[];
-      for (final item in fixedItems) {
-        final x = (item['x'] as num).toDouble();
-        final y = (item['y'] as num).toDouble();
-        final w = ((item['width'] as num).toDouble() * 8);
-        final h = ((item['height'] as num).toDouble() * 8);
-        occupied.add(Rect.fromLTWH(x, y, w, h));
-        final placed = {
-          'name': item['name'],
-          'customName': item['customName'],
-          'type': item['type'],
-          'width': item['width'],
-          'height': item['height'],
-          'floor': item['floor'],
-          'x': x,
-          'y': y,
-          'fixedPosition': true,
-        };
-        rooms.add(placed);
-        floorPlaced.add(placed);
-      }
-
-      bool canPlace(
-        double x,
-        double y,
-        double w,
-        double h, {
-        double clearance = walkwayGap,
-      }) {
-        if (x < startX || y < startY) return false;
-        if (x + w > maxWidthPx || y + h > maxHeightPx) return false;
-        final r = Rect.fromLTWH(x, y, w, h);
-        final check = clearance > 0 ? r.inflate(clearance) : r;
-        for (final o in occupied) {
-          if (check.overlaps(o)) return false;
-        }
-        return true;
-      }
-
-      Map<String, dynamic>? placeExact(
-        Map<String, dynamic> item,
-        Offset point, {
-        double snap = cell,
-        double clearance = 0,
-      }) {
-        final w = ((item['width'] as num).toDouble() * 8);
-        final h = ((item['height'] as num).toDouble() * 8);
-        final sx = ((point.dx / snap).round() * snap).toDouble();
-        final sy = ((point.dy / snap).round() * snap).toDouble();
-        if (!canPlace(sx, sy, w, h, clearance: clearance)) return null;
-        occupied.add(Rect.fromLTWH(sx, sy, w, h));
-        final placed = {...item, 'x': sx, 'y': sy};
-        rooms.add(placed);
-        floorPlaced.add(placed);
-        return placed;
-      }
-
-      Map<String, dynamic> place(
-        Map<String, dynamic> item,
-        List<Offset> preferred, {
-        double snap = cell,
-        double clearance = walkwayGap,
-      }) {
-        final w = ((item['width'] as num).toDouble() * 8);
-        final h = ((item['height'] as num).toDouble() * 8);
-
-        Offset snapPoint(Offset p) {
-          final sx = ((p.dx / snap).round() * snap).toDouble();
-          final sy = ((p.dy / snap).round() * snap).toDouble();
-          return Offset(sx, sy);
-        }
-
-        for (final p in preferred) {
-          final q = snapPoint(p);
-          if (canPlace(q.dx, q.dy, w, h, clearance: clearance)) {
-            occupied.add(Rect.fromLTWH(q.dx, q.dy, w, h));
-            final placed = {...item, 'x': q.dx, 'y': q.dy};
-            rooms.add(placed);
-            floorPlaced.add(placed);
-            return placed;
-          }
-        }
-
-        Offset anchor() {
-          if (occupied.isEmpty) return const Offset(startX, startY);
-          double sx = 0;
-          double sy = 0;
-          for (final r in occupied) {
-            sx += r.center.dx;
-            sy += r.center.dy;
-          }
-          return Offset(sx / occupied.length, sy / occupied.length);
-        }
-
-        final a = anchor();
-        double bestScore = double.infinity;
-        Offset? bestPos;
-        for (double y = startY; y <= maxHeightPx - h; y += cell) {
-          for (double x = startX; x <= maxWidthPx - w; x += cell) {
-            if (canPlace(x, y, w, h, clearance: clearance)) {
-              final c = Offset(x + w / 2, y + h / 2);
-              final score =
-                  (c - a).distance +
-                  ((y - startY).abs() * 0.35) +
-                  ((x - startX).abs() * 0.08);
-              if (score < bestScore) {
-                bestScore = score;
-                bestPos = Offset(x, y);
-              }
-            }
-          }
-        }
-
-        if (bestPos != null) {
-          occupied.add(Rect.fromLTWH(bestPos.dx, bestPos.dy, w, h));
-          final placed = {...item, 'x': bestPos.dx, 'y': bestPos.dy};
-          rooms.add(placed);
-          floorPlaced.add(placed);
-          return placed;
-        }
-
-        final fx = startX;
-        final fy = startY;
-        occupied.add(Rect.fromLTWH(fx, fy, w, h));
-        final fallback = {...item, 'x': fx, 'y': fy};
-        rooms.add(fallback);
-        floorPlaced.add(fallback);
-        return fallback;
-      }
-
-      ({Map<String, dynamic> primary, Map<String, dynamic> secondary})?
-      placeAdjacentPair(
-        Map<String, dynamic> primaryItem,
-        Map<String, dynamic> secondaryItem, {
-        required List<Offset> primaryPreferred,
-        List<String> secondarySides = const ['right', 'left', 'bottom', 'top'],
-        double gap = touchGap,
-      }) {
-        final pw = ((primaryItem['width'] as num).toDouble() * 8);
-        final ph = ((primaryItem['height'] as num).toDouble() * 8);
-        final sw = ((secondaryItem['width'] as num).toDouble() * 8);
-        final sh = ((secondaryItem['height'] as num).toDouble() * 8);
-
-        Offset snapPoint(Offset p) {
-          final sx = ((p.dx / cell).round() * cell).toDouble();
-          final sy = ((p.dy / cell).round() * cell).toDouble();
-          return Offset(sx, sy);
-        }
-
-        ({double x, double y}) secondaryPos(String side, double px, double py) {
-          switch (side) {
-            case 'left':
-              return (x: px - sw - gap, y: py + (ph - sh) / 2);
-            case 'top':
-              return (x: px + (pw - sw) / 2, y: py - sh - gap);
-            case 'bottom':
-              return (x: px + (pw - sw) / 2, y: py + ph + gap);
-            case 'right':
-            default:
-              return (x: px + pw + gap, y: py + (ph - sh) / 2);
-          }
-        }
-
-        bool tryPlace(double px, double py) {
-          if (!canPlace(px, py, pw, ph, clearance: 0)) return false;
-          final tempPrimary = Rect.fromLTWH(px, py, pw, ph);
-          occupied.add(tempPrimary);
-
-          for (final side in secondarySides) {
-            final p = secondaryPos(side, px, py);
-            if (canPlace(p.x, p.y, sw, sh, clearance: 0)) {
-              occupied.removeLast();
-              final primaryPlaced = {...primaryItem, 'x': px, 'y': py};
-              final secondaryPlaced = {...secondaryItem, 'x': p.x, 'y': p.y};
-              occupied.add(Rect.fromLTWH(px, py, pw, ph));
-              occupied.add(Rect.fromLTWH(p.x, p.y, sw, sh));
-              rooms.add(primaryPlaced);
-              rooms.add(secondaryPlaced);
-              floorPlaced.add(primaryPlaced);
-              floorPlaced.add(secondaryPlaced);
-              return true;
-            }
-          }
-
-          occupied.removeLast();
-          return false;
-        }
-
-        for (final p in primaryPreferred) {
-          final q = snapPoint(p);
-          if (tryPlace(q.dx, q.dy)) {
-            final primaryPlaced = rooms[rooms.length - 2];
-            final secondaryPlaced = rooms.last;
-            return (primary: primaryPlaced, secondary: secondaryPlaced);
-          }
-        }
-
-        for (double y = startY; y <= maxHeightPx - ph; y += cell) {
-          for (double x = startX; x <= maxWidthPx - pw; x += cell) {
-            if (tryPlace(x, y)) {
-              final primaryPlaced = rooms[rooms.length - 2];
-              final secondaryPlaced = rooms.last;
-              return (primary: primaryPlaced, secondary: secondaryPlaced);
-            }
-          }
-        }
-
-        return null;
-      }
-
-      Map<String, dynamic>? popOne(String type) {
-        final i = dynamicItems.indexWhere((e) => e['type'] == type);
-        if (i < 0) return null;
-        return dynamicItems.removeAt(i);
-      }
-
-      List<Map<String, dynamic>> popAll(String type) {
-        final result = <Map<String, dynamic>>[];
-        for (int i = dynamicItems.length - 1; i >= 0; i--) {
-          if (dynamicItems[i]['type'] == type) {
-            result.add(dynamicItems.removeAt(i));
-          }
-        }
-        return result.reversed.toList();
-      }
-
-      double w(Map<String, dynamic> item) =>
-          ((item['width'] as num).toDouble() * 8);
-      double h(Map<String, dynamic> item) =>
-          ((item['height'] as num).toDouble() * 8);
-      Map<String, dynamic>? placeBalconyOutside(
-        Map<String, dynamic> balcony,
-        Map<String, dynamic> anchor, {
-        List<String> sides = const ['top', 'right', 'left', 'bottom'],
-      }) {
-        final ax = (anchor['x'] as num).toDouble();
-        final ay = (anchor['y'] as num).toDouble();
-        final aw = w(anchor);
-        final ah = h(anchor);
-
-        for (final side in sides) {
-          final b = Map<String, dynamic>.from(balcony);
-          var bw = w(b);
-          var bh = h(b);
-          double bx;
-          double by;
-
-          if (side == 'top' || side == 'bottom') {
-            // Keep attached part square/clean and clip extra unattached width.
-            final attachedW = math.max(40.0, math.min(bw, aw - 4));
-            b['width'] = attachedW / 8;
-            bw = attachedW;
-            bx = ax + (aw - bw) / 2;
-            by = side == 'top' ? ay - bh - touchGap : ay + ah + touchGap;
-          } else {
-            // Clip extra unattached height on side-attached balconies.
-            final attachedH = math.max(32.0, math.min(bh, ah - 4));
-            b['height'] = attachedH / 8;
-            bh = attachedH;
-            bx = side == 'left' ? ax - bw - touchGap : ax + aw + touchGap;
-            by = ay + (ah - bh) / 2;
-          }
-
-          final placed = placeExact(b, Offset(bx, by));
-          if (placed != null) return placed;
-        }
-
-        return null;
-      }
-
-      final livingRaw = popOne(RoomType.living.name);
-      Map<String, dynamic>? living;
-      if (livingRaw != null) {
-        final lw = w(livingRaw);
-        living = place(livingRaw, [
-          Offset(startX + ((maxWidthPx - startX - lw) / 2), startY + 90),
-          Offset(startX + ((maxWidthPx - startX - lw) / 2), startY + 70),
-        ]);
-      }
-
-      final diningRaw = popOne(RoomType.dining.name);
-      final kitchenRaw = popOne(RoomType.kitchen.name);
-      Map<String, dynamic>? dining;
-      Map<String, dynamic>? kitchen;
-
-      if (diningRaw != null && kitchenRaw != null) {
-        final preferred = living != null
-            ? [
-                Offset(
-                  (living['x'] as num).toDouble() - w(diningRaw) - touchGap,
-                  (living['y'] as num).toDouble(),
-                ),
-                Offset(
-                  (living['x'] as num).toDouble(),
-                  (living['y'] as num).toDouble() - h(diningRaw) - touchGap,
-                ),
-                Offset(
-                  (living['x'] as num).toDouble() + w(living) + touchGap,
-                  (living['y'] as num).toDouble(),
-                ),
-              ]
-            : [const Offset(startX + 40, startY + 60)];
-
-        final pair = placeAdjacentPair(
-          diningRaw,
-          kitchenRaw,
-          primaryPreferred: preferred,
-          secondarySides: const ['right', 'left', 'bottom', 'top'],
-        );
-        if (pair != null) {
-          dining = pair.primary;
-          kitchen = pair.secondary;
-        } else {
-          dining = place(diningRaw, preferred);
-          kitchen = place(kitchenRaw, [
-            Offset(
-              (dining['x'] as num).toDouble() + w(dining) + touchGap,
-              (dining['y'] as num).toDouble(),
-            ),
-          ]);
-        }
-      } else if (diningRaw != null) {
-        dining = place(diningRaw, [const Offset(startX, startY + 60)]);
-      } else if (kitchenRaw != null) {
-        kitchen = place(kitchenRaw, [const Offset(startX + 120, startY + 60)]);
-      }
-
-      final poojaRooms = popAll(RoomType.poojaRoom.name);
-      for (int i = 0; i < poojaRooms.length; i++) {
-        final p = poojaRooms[i];
-        if (living != null) {
-          place(p, [
-            Offset(
-              (living['x'] as num).toDouble() - w(p) - smallGap,
-              (living['y'] as num).toDouble() - h(p) - smallGap - (i * 10),
-            ),
-            Offset(
-              (living['x'] as num).toDouble() + w(living) + smallGap,
-              (living['y'] as num).toDouble() - h(p) - smallGap - (i * 10),
-            ),
-          ]);
-        } else {
-          place(p, [Offset(startX + (i * 20), startY)]);
-        }
-      }
-
-      final guestRooms = popAll(RoomType.guestRoom.name);
-      for (int i = 0; i < guestRooms.length; i++) {
-        final g = guestRooms[i];
-        if (living != null) {
-          place(g, [
-            Offset(
-              (living['x'] as num).toDouble() - w(g) - touchGap,
-              (living['y'] as num).toDouble() + h(living) * 0.35 + (i * 10),
-            ),
-            Offset(
-              (living['x'] as num).toDouble() + w(living) + touchGap,
-              (living['y'] as num).toDouble() + h(living) * 0.35 + (i * 10),
-            ),
-          ]);
-        } else {
-          place(g, [Offset(startX, startY + 180 + (i * 20))]);
-        }
-      }
-
-      final bedrooms = [
-        ...popAll(RoomType.bedroom.name),
-        ...popAll(RoomType.kidsRoom.name),
-      ];
-      final placedBedrooms = <Map<String, dynamic>>[];
-      final bathrooms = popAll(RoomType.bathroom.name);
-      final attachedTargetForFloor = math.min(
-        attachedBathroomsRemaining,
-        math.min(bedrooms.length, bathrooms.length),
-      );
-      int attachedUsedForFloor = 0;
-      double privateX = startX;
-      double privateY = living != null
-          ? (living['y'] as num).toDouble() + h(living) + touchGap
-          : startY + 160;
-      double privateRowH = 0;
-
-      for (final bed in bedrooms) {
-        final bw = w(bed);
-        final bh = h(bed);
-        if (privateX + bw > maxWidthPx) {
-          privateX = startX;
-          privateY += privateRowH + touchGap;
-          privateRowH = 0;
-        }
-        if (bathrooms.isNotEmpty &&
-            attachedUsedForFloor < attachedTargetForFloor) {
-          final bath = bathrooms.removeAt(0);
-          final pair = placeAdjacentPair(
-            bed,
-            bath,
-            primaryPreferred: [Offset(privateX, privateY)],
-            secondarySides: const ['right', 'left', 'bottom', 'top'],
-          );
-          if (pair != null) {
-            final placedBed = pair.primary;
-            final placedBath = pair.secondary;
-            placedBedrooms.add(placedBed);
-            final pairRight = math.max(
-              (placedBed['x'] as num).toDouble() + w(placedBed),
-              (placedBath['x'] as num).toDouble() + w(placedBath),
-            );
-            privateX = pairRight + touchGap;
-            privateRowH = math.max(
-              privateRowH,
-              math.max(h(placedBed), h(placedBath)),
-            );
-            attachedUsedForFloor += 1;
-            continue;
-          }
-          bathrooms.insert(0, bath);
-        }
-
-        final placedBed = place(bed, [Offset(privateX, privateY)]);
-        placedBedrooms.add(placedBed);
-        privateX = (placedBed['x'] as num).toDouble() + bw + touchGap;
-        privateRowH = math.max(privateRowH, bh);
-      }
-
-      attachedBathroomsRemaining -= attachedUsedForFloor;
-
-      final studyOffice = [
-        ...popAll(RoomType.studyRoom.name),
-        ...popAll(RoomType.office.name),
-      ];
-      for (final s in studyOffice) {
-        if (living != null) {
-          place(s, [
-            Offset(
-              (living['x'] as num).toDouble() + w(living) + touchGap,
-              (living['y'] as num).toDouble() + h(living) + touchGap,
-            ),
-            Offset(
-              (living['x'] as num).toDouble() - w(s) - touchGap,
-              (living['y'] as num).toDouble() + h(living) + touchGap,
-            ),
-          ]);
-        } else {
-          place(s, [Offset(startX + 60, privateY + privateRowH + 20)]);
-        }
-      }
-
-      final serviceRooms = [
-        ...popAll(RoomType.utility.name),
-        ...popAll(RoomType.storeRoom.name),
-      ];
-      for (final s in serviceRooms) {
-        if (kitchen != null) {
-          place(s, [
-            Offset(
-              (kitchen['x'] as num).toDouble() + w(kitchen) + touchGap,
-              (kitchen['y'] as num).toDouble(),
-            ),
-            Offset(
-              (kitchen['x'] as num).toDouble(),
-              (kitchen['y'] as num).toDouble() + h(kitchen) + touchGap,
-            ),
-          ]);
-        } else {
-          place(s, [Offset(startX + 180, startY + 210)]);
-        }
-      }
-
-      for (final bath in bathrooms) {
-        place(bath, [
-          Offset(startX + 10, privateY + privateRowH + touchGap),
-          Offset(startX + 130, privateY + privateRowH + touchGap),
-        ]);
-      }
-
-      final balconies = popAll(RoomType.balcony.name);
-      for (int i = 0; i < balconies.length; i++) {
-        final b = balconies[i];
-        Map<String, dynamic>? anchor = living;
-        if (anchor == null && placedBedrooms.isNotEmpty) {
-          anchor = placedBedrooms[i % placedBedrooms.length];
-        }
-        anchor ??= kitchen;
-        anchor ??= dining;
-
-        Map<String, dynamic>? placed;
-        if (anchor != null) {
-          placed = placeBalconyOutside(
-            b,
-            anchor,
-            sides: living != null
-                ? const ['top', 'right', 'left', 'bottom']
-                : const ['right', 'top', 'left', 'bottom'],
-          );
-        }
-
-        placed ??= place(b, [
-          Offset(startX + 10 + (i * 20), startY + 8),
-          Offset(maxWidthPx - w(b) - 10, startY + 8),
-        ]);
-      }
-
-      for (final g in popAll(RoomType.garage.name)) {
-        place(g, [Offset(startX, maxHeightPx - h(g) - 20)]);
-      }
-
-      while (dynamicItems.isNotEmpty) {
-        place(dynamicItems.removeAt(0), [const Offset(startX, startY)]);
-      }
-
-      // Compact movable rooms to reduce random large empty gaps.
-      Rect roomRect(Map<String, dynamic> r) {
-        return Rect.fromLTWH(
-          (r['x'] as num).toDouble(),
-          (r['y'] as num).toDouble(),
-          ((r['width'] as num).toDouble() * 8),
-          ((r['height'] as num).toDouble() * 8),
-        );
-      }
-
-      bool isLocked(Map<String, dynamic> r) {
-        final name = (r['name'] ?? '').toString().toLowerCase();
-        final custom = (r['customName'] ?? '').toString().toLowerCase();
-        final type = (r['type'] ?? '').toString();
-        return r['fixedPosition'] == true ||
-            name.contains('corridor') ||
-            custom.contains('corridor') ||
-            type == RoomType.stairs.name;
-      }
-
-      bool hasCollision(Map<String, dynamic> room, Rect next) {
-        if (next.left < startX || next.top < startY) return true;
-        if (next.right > maxWidthPx || next.bottom > maxHeightPx) return true;
-        for (final other in floorPlaced) {
-          if (identical(room, other)) continue;
-          if (next.overlaps(roomRect(other))) return true;
-        }
-        return false;
-      }
-
-      double overlapLength(
-        double aStart,
-        double aEnd,
-        double bStart,
-        double bEnd,
-      ) {
-        return math.max(0.0, math.min(aEnd, bEnd) - math.max(aStart, bStart));
-      }
-
-      Rect? bestSnapRect(Map<String, dynamic> room) {
-        final current = roomRect(room);
-        const minSupport = 18.0;
-        const maxSnapGap = 96.0;
-
-        Rect? bestRect;
-        double bestGap = double.infinity;
-        double bestShift = double.infinity;
-        double bestSupport = -1;
-
-        void consider(Rect candidate, double gap, double support) {
-          if (support < minSupport || gap <= 0 || gap > maxSnapGap) return;
-          if (hasCollision(room, candidate)) return;
-          final shift =
-              (candidate.left - current.left).abs() +
-              (candidate.top - current.top).abs();
-          final isBetter =
-              gap < bestGap - 0.1 ||
-              ((gap - bestGap).abs() <= 0.1 && support > bestSupport + 0.1) ||
-              ((gap - bestGap).abs() <= 0.1 &&
-                  (support - bestSupport).abs() <= 0.1 &&
-                  shift < bestShift);
-          if (isBetter) {
-            bestRect = candidate;
-            bestGap = gap;
-            bestShift = shift;
-            bestSupport = support;
-          }
-        }
-
-        for (final other in floorPlaced) {
-          if (identical(room, other)) continue;
-          final target = roomRect(other);
-          final verticalSupport = overlapLength(
-            current.top,
-            current.bottom,
-            target.top,
-            target.bottom,
-          );
-          if (verticalSupport >= minSupport) {
-            final gapToLeft = target.left - current.right;
-            consider(
-              Rect.fromLTWH(
-                target.left - current.width,
-                current.top,
-                current.width,
-                current.height,
-              ),
-              gapToLeft,
-              verticalSupport,
-            );
-
-            final gapToRight = current.left - target.right;
-            consider(
-              Rect.fromLTWH(
-                target.right,
-                current.top,
-                current.width,
-                current.height,
-              ),
-              gapToRight,
-              verticalSupport,
-            );
-          }
-
-          final horizontalSupport = overlapLength(
-            current.left,
-            current.right,
-            target.left,
-            target.right,
-          );
-          if (horizontalSupport >= minSupport) {
-            final gapAbove = target.top - current.bottom;
-            consider(
-              Rect.fromLTWH(
-                current.left,
-                target.top - current.height,
-                current.width,
-                current.height,
-              ),
-              gapAbove,
-              horizontalSupport,
-            );
-
-            final gapBelow = current.top - target.bottom;
-            consider(
-              Rect.fromLTWH(
-                current.left,
-                target.bottom,
-                current.width,
-                current.height,
-              ),
-              gapBelow,
-              horizontalSupport,
-            );
-          }
-        }
-
-        return bestRect;
-      }
-
-      final movable = floorPlaced.where((r) => !isLocked(r)).toList()
-        ..sort((a, b) {
-          final ay = (a['y'] as num).toDouble();
-          final by = (b['y'] as num).toDouble();
-          if ((ay - by).abs() > 0.1) return ay.compareTo(by);
-          final ax = (a['x'] as num).toDouble();
-          final bx = (b['x'] as num).toDouble();
-          return ax.compareTo(bx);
-        });
-
-      for (int pass = 0; pass < 6; pass++) {
-        var changed = false;
-        for (final r in movable) {
-          final snapped = bestSnapRect(r);
-          if (snapped == null) continue;
-          final current = roomRect(r);
-          if ((snapped.left - current.left).abs() < 0.1 &&
-              (snapped.top - current.top).abs() < 0.1) {
-            continue;
-          }
-          r['x'] = snapped.left;
-          r['y'] = snapped.top;
-          changed = true;
-        }
-        if (!changed) {
-          break;
-        }
-      }
-
-      for (final r in movable) {
-        var moved = true;
-        while (moved) {
-          moved = false;
-          final current = roomRect(r);
-          final up = current.shift(const Offset(0, -cell));
-          if (!hasCollision(r, up)) {
-            r['y'] = (r['y'] as num).toDouble() - cell;
-            moved = true;
-            continue;
-          }
-          final left = current.shift(const Offset(-cell, 0));
-          if (!hasCollision(r, left)) {
-            r['x'] = (r['x'] as num).toDouble() - cell;
-            moved = true;
-          }
-        }
-      }
-    }
-
-    return rooms;
-  }
-
-  List<Map<String, dynamic>> _buildAutoStructures(
-    List<Map<String, dynamic>> rooms,
-  ) {
-    final structures = <Map<String, dynamic>>[];
-    final roomsByFloor = <int, List<Map<String, dynamic>>>{};
-    final sharedDoorPairs = <String>{};
-    for (final r in rooms) {
-      final f = (r['floor'] as num?)?.toInt() ?? 0;
-      roomsByFloor.putIfAbsent(f, () => []);
-      roomsByFloor[f]!.add(r);
-    }
-
-    Rect openingFootprint(Map<String, dynamic> s) {
-      final x = (s['x'] as num).toDouble();
-      final y = (s['y'] as num).toDouble();
-      final w = (s['width'] as num).toDouble();
-      final h = (s['height'] as num).toDouble();
-      final r = ((s['rotation'] as num?)?.toDouble() ?? 0).abs();
-      final center = Offset(x + w / 2, y + h / 2);
-      final vertical = (r % math.pi - math.pi / 2).abs() < 0.2;
-      final fw = vertical ? h : w;
-      final fh = vertical ? w : h;
-      return Rect.fromCenter(center: center, width: fw, height: fh);
-    }
-
-    bool openingOverlaps(Map<String, dynamic> a, Map<String, dynamic> b) {
-      return openingFootprint(
-        a,
-      ).inflate(1.5).overlaps(openingFootprint(b).inflate(1.5));
-    }
-
-    bool canAddOpening(Map<String, dynamic> candidate) {
-      final floor = (candidate['floor'] as num?)?.toInt() ?? 0;
-      final type = (candidate['type'] ?? '').toString();
-      for (final s in structures) {
-        if ((s['floor'] as num?)?.toInt() != floor) continue;
-        final st = (s['type'] ?? '').toString();
-        if (st != 'door' && st != 'window') continue;
-        if (!openingOverlaps(s, candidate)) continue;
-        if (type == 'window') return false;
-        if (type == 'door' && st == 'door') return false;
-      }
-      return true;
-    }
-
-    void removeOverlappingWindowsForDoor(Map<String, dynamic> door) {
-      final floor = (door['floor'] as num?)?.toInt() ?? 0;
-      structures.removeWhere((s) {
-        if ((s['floor'] as num?)?.toInt() != floor) return false;
-        if ((s['type'] ?? '').toString() != 'window') return false;
-        return openingOverlaps(s, door);
-      });
-    }
-
-    Map<String, dynamic>? addOnWall({
-      required String type,
-      required String side,
-      required double roomX,
-      required double roomY,
-      required double roomW,
-      required double roomH,
-      required int floor,
-      required double length,
-      double thickness = 6.0,
-      double align = 0.5,
-    }) {
-      final clampedAlign = align.clamp(0.18, 0.82).toDouble();
-      late final Map<String, dynamic> candidate;
-      if (side == 'left' || side == 'right') {
-        final minCy = roomY + 10;
-        final maxCy = roomY + roomH - 10;
-        final cy = (roomY + roomH * clampedAlign).clamp(minCy, maxCy);
-        final wallX = side == 'left' ? roomX : roomX + roomW;
-        candidate = {
-          'type': type,
-          'x': wallX - length / 2,
-          'y': cy - thickness / 2,
-          'width': length,
-          'height': thickness,
-          'rotation': math.pi / 2,
-          'floor': floor,
-        };
-      } else {
-        final minCx = roomX + 10;
-        final maxCx = roomX + roomW - 10;
-        final cx = (roomX + roomW * clampedAlign).clamp(minCx, maxCx);
-        final wallY = side == 'top' ? roomY : roomY + roomH;
-        candidate = {
-          'type': type,
-          'x': cx - length / 2,
-          'y': wallY - thickness / 2,
-          'width': length,
-          'height': thickness,
-          'rotation': 0.0,
-          'floor': floor,
-        };
-      }
-
-      if (!canAddOpening(candidate)) {
-        return null;
-      }
-
-      if (type == 'door') {
-        removeOverlappingWindowsForDoor(candidate);
-      }
-
-      structures.add(candidate);
-      return candidate;
-    }
-
-    bool isDuplicateDoor(Map<String, dynamic> door) {
-      final floor = (door['floor'] as num?)?.toInt() ?? 0;
-      final x = (door['x'] as num).toDouble();
-      final y = (door['y'] as num).toDouble();
-      final w = (door['width'] as num).toDouble();
-      final h = (door['height'] as num).toDouble();
-      final r = (door['rotation'] as num?)?.toDouble() ?? 0;
-      final c = Offset(x + w / 2, y + h / 2);
-
-      for (final s in structures) {
-        if (s['type'] != 'door') continue;
-        if (identical(s, door)) continue;
-        if ((s['floor'] as num?)?.toInt() != floor) continue;
-        final sx = (s['x'] as num).toDouble();
-        final sy = (s['y'] as num).toDouble();
-        final sw = (s['width'] as num).toDouble();
-        final sh = (s['height'] as num).toDouble();
-        final sr = (s['rotation'] as num?)?.toDouble() ?? 0;
-        final sc = Offset(sx + sw / 2, sy + sh / 2);
-        final sameRotation = (sr - r).abs() < 0.15;
-        if (sameRotation && (sc - c).distance < 10) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    Offset centerOf(Map<String, dynamic> room) {
-      final x = (room['x'] as num).toDouble();
-      final y = (room['y'] as num).toDouble();
-      final w = ((room['width'] as num).toDouble() * 8);
-      final h = ((room['height'] as num).toDouble() * 8);
-      return Offset(x + w / 2, y + h / 2);
-    }
-
-    Map<String, dynamic>? nearestOfTypes(
-      Map<String, dynamic> room,
-      List<String> types,
-    ) {
-      final floor = (room['floor'] as num).toInt();
-      final sourceCenter = centerOf(room);
-      Map<String, dynamic>? best;
-      double bestDist = double.infinity;
-
-      for (final candidate in roomsByFloor[floor] ?? const []) {
-        if (identical(candidate, room)) continue;
-        final t = (candidate['type'] ?? '').toString();
-        if (!types.contains(t)) continue;
-        final dist = (sourceCenter - centerOf(candidate)).distance;
-        if (dist < bestDist) {
-          bestDist = dist;
-          best = candidate;
-        }
-      }
-      return best;
-    }
-
-    ({String side, double align}) sideToward(
-      Map<String, dynamic> room,
-      Map<String, dynamic>? target,
-    ) {
-      final x = (room['x'] as num).toDouble();
-      final y = (room['y'] as num).toDouble();
-      final roomW = ((room['width'] as num).toDouble() * 8);
-      final roomH = ((room['height'] as num).toDouble() * 8);
-
-      if (target == null) {
-        return (side: 'bottom', align: 0.5);
-      }
-
-      final c1 = centerOf(room);
-      final c2 = centerOf(target);
-      final dx = c2.dx - c1.dx;
-      final dy = c2.dy - c1.dy;
-
-      if (dx.abs() >= dy.abs()) {
-        final side = dx >= 0 ? 'right' : 'left';
-        final align = ((c2.dy - y) / roomH).clamp(0.2, 0.8).toDouble();
-        return (side: side, align: align);
-      } else {
-        final side = dy >= 0 ? 'bottom' : 'top';
-        final align = ((c2.dx - x) / roomW).clamp(0.2, 0.8).toDouble();
-        return (side: side, align: align);
-      }
-    }
-
-    ({String side, double align})? sharedWallPlacement(
-      Map<String, dynamic> room,
-      Map<String, dynamic> target,
-    ) {
-      final rx = (room['x'] as num).toDouble();
-      final ry = (room['y'] as num).toDouble();
-      final rw = ((room['width'] as num).toDouble() * 8);
-      final rh = ((room['height'] as num).toDouble() * 8);
-      final tx = (target['x'] as num).toDouble();
-      final ty = (target['y'] as num).toDouble();
-      final tw = ((target['width'] as num).toDouble() * 8);
-      final th = ((target['height'] as num).toDouble() * 8);
-
-      const tol = 0.1;
-
-      final rightTouch = (rx + rw - tx).abs() <= tol;
-      final leftTouch = (rx - (tx + tw)).abs() <= tol;
-      final bottomTouch = (ry + rh - ty).abs() <= tol;
-      final topTouch = (ry - (ty + th)).abs() <= tol;
-
-      if (rightTouch || leftTouch) {
-        final overlapTop = math.max(ry, ty);
-        final overlapBottom = math.min(ry + rh, ty + th);
-        if (overlapBottom - overlapTop > 10) {
-          final mid = (overlapTop + overlapBottom) / 2;
-          final align = ((mid - ry) / rh).clamp(0.2, 0.8).toDouble();
-          return (side: rightTouch ? 'right' : 'left', align: align);
-        }
-      }
-
-      if (bottomTouch || topTouch) {
-        final overlapLeft = math.max(rx, tx);
-        final overlapRight = math.min(rx + rw, tx + tw);
-        if (overlapRight - overlapLeft > 10) {
-          final mid = (overlapLeft + overlapRight) / 2;
-          final align = ((mid - rx) / rw).clamp(0.2, 0.8).toDouble();
-          return (side: bottomTouch ? 'bottom' : 'top', align: align);
-        }
-      }
-
-      return null;
-    }
-
-    double sharedWallOverlap(
-      Map<String, dynamic> room,
-      Map<String, dynamic> target,
-    ) {
-      final rx = (room['x'] as num).toDouble();
-      final ry = (room['y'] as num).toDouble();
-      final rw = ((room['width'] as num).toDouble() * 8);
-      final rh = ((room['height'] as num).toDouble() * 8);
-      final tx = (target['x'] as num).toDouble();
-      final ty = (target['y'] as num).toDouble();
-      final tw = ((target['width'] as num).toDouble() * 8);
-      final th = ((target['height'] as num).toDouble() * 8);
-
-      final verticalOverlap = math.max(
-        0.0,
-        math.min(ry + rh, ty + th) - math.max(ry, ty),
-      );
-      final horizontalOverlap = math.max(
-        0.0,
-        math.min(rx + rw, tx + tw) - math.max(rx, tx),
-      );
-
-      final placement = sharedWallPlacement(room, target);
-      if (placement == null) return 0.0;
-      return placement.side == 'left' || placement.side == 'right'
-          ? verticalOverlap
-          : horizontalOverlap;
-    }
-
-    Map<String, dynamic>? bestSharedWallNeighbor(Map<String, dynamic> room) {
-      final floor = (room['floor'] as num?)?.toInt() ?? 0;
-      Map<String, dynamic>? best;
-      double bestOverlap = 0.0;
-
-      for (final candidate in roomsByFloor[floor] ?? const []) {
-        if (identical(candidate, room)) continue;
-        final overlap = sharedWallOverlap(room, candidate);
-        if (overlap > bestOverlap + 0.1) {
-          best = candidate;
-          bestOverlap = overlap;
-        }
-      }
-
-      return best;
-    }
-
-    Set<String> sharedWallSides(Map<String, dynamic> room) {
-      final floor = (room['floor'] as num?)?.toInt() ?? 0;
-      final sides = <String>{};
-      for (final candidate in roomsByFloor[floor] ?? const []) {
-        if (identical(candidate, room)) continue;
-        final placement = sharedWallPlacement(room, candidate);
-        if (placement == null) continue;
-        sides.add(placement.side);
-      }
-      return sides;
-    }
-
-    for (final room in rooms) {
-      final floor = (room['floor'] as num).toInt();
-      final x = (room['x'] as num).toDouble();
-      final y = (room['y'] as num).toDouble();
-      final roomType = (room['type'] ?? '').toString().toLowerCase();
-      final roomName = (room['name'] ?? '').toString().toLowerCase();
-      final customName = (room['customName'] ?? '').toString().toLowerCase();
-      final roomW = ((room['width'] as num).toDouble() * 8);
-      final roomH = ((room['height'] as num).toDouble() * 8);
-      if (roomW < 24 || roomH < 24) {
-        continue;
-      }
-
-      final isStairs = roomType.contains('stairs');
-      final isCorridor =
-          roomName.contains('corridor') || customName.contains('corridor');
-      final isBathroom = roomType.contains('bathroom');
-      final isUtility = roomType.contains('utility');
-      final isStore = roomType.contains('store');
-      final isBalcony = roomType.contains('balcony');
-      final isKitchen = roomType.contains('kitchen');
-      final isLiving = roomType.contains('living');
-      final isBedroom =
-          roomType.contains('bedroom') ||
-          roomType.contains('guest') ||
-          roomType.contains('kids');
-      final isStudy = roomType.contains('study') || roomType.contains('office');
-      final sharedNeighbor = bestSharedWallNeighbor(room);
-
-      if (!isStairs && !isCorridor) {
-        Map<String, dynamic>? target = sharedNeighbor;
-        if (target == null) {
-          if (isBedroom) {
-            target = nearestOfTypes(room, [
-              RoomType.bathroom.name,
-              RoomType.living.name,
-            ]);
-          } else if (isBathroom) {
-            target = nearestOfTypes(room, [
-              RoomType.bedroom.name,
-              RoomType.kidsRoom.name,
-              RoomType.guestRoom.name,
-              RoomType.living.name,
-            ]);
-          } else if (isKitchen) {
-            target = nearestOfTypes(room, [
-              RoomType.dining.name,
-              RoomType.living.name,
-            ]);
-          } else if (roomType.contains('dining')) {
-            target = nearestOfTypes(room, [
-              RoomType.kitchen.name,
-              RoomType.living.name,
-            ]);
-          } else if (roomType.contains('pooja')) {
-            target = nearestOfTypes(room, [RoomType.living.name]);
-          } else if (isStudy) {
-            target = nearestOfTypes(room, [
-              RoomType.living.name,
-              RoomType.bedroom.name,
-            ]);
-          } else if (isUtility || isStore) {
-            target = nearestOfTypes(room, [
-              RoomType.kitchen.name,
-              RoomType.dining.name,
-            ]);
-          } else if (isBalcony) {
-            target = nearestOfTypes(room, [
-              RoomType.living.name,
-              RoomType.bedroom.name,
-            ]);
-          } else if (roomType.contains('living')) {
-            target = nearestOfTypes(room, [
-              RoomType.dining.name,
-              RoomType.kitchen.name,
-              RoomType.guestRoom.name,
-              RoomType.bedroom.name,
-            ]);
-          }
-        }
-
-        final placement = target != null
-            ? (sharedWallPlacement(room, target) ?? sideToward(room, target))
-            : sideToward(room, target);
-        final doorSide = placement.side;
-        final doorAlign = placement.align;
-        final doorWallLength = (doorSide == 'left' || doorSide == 'right')
-            ? roomH
-            : roomW;
-        final doorLength = (doorWallLength * 0.30).clamp(14.0, 42.0).toDouble();
-        final roomIndex = rooms.indexOf(room);
-        final targetIndex = target == null ? -1 : rooms.indexOf(target);
-        final onSharedWall =
-            target != null &&
-            sharedWallPlacement(room, target) != null &&
-            roomIndex >= 0 &&
-            targetIndex >= 0;
-
-        if (onSharedWall) {
-          final a = math.min(roomIndex, targetIndex);
-          final b = math.max(roomIndex, targetIndex);
-          final pairKey = '$floor-$a-$b';
-          if (!sharedDoorPairs.contains(pairKey)) {
-            final created = addOnWall(
-              type: 'door',
-              side: doorSide,
-              roomX: x,
-              roomY: y,
-              roomW: roomW,
-              roomH: roomH,
-              floor: floor,
-              length: doorLength,
-              align: doorAlign,
-            );
-            if (created != null && !isDuplicateDoor(created)) {
-              sharedDoorPairs.add(pairKey);
-            } else if (created != null) {
-              structures.removeLast();
-            }
-          }
-        } else {
-          final created = addOnWall(
-            type: 'door',
-            side: doorSide,
-            roomX: x,
-            roomY: y,
-            roomW: roomW,
-            roomH: roomH,
-            floor: floor,
-            length: doorLength,
-            align: doorAlign,
-          );
-          if (created != null && isDuplicateDoor(created)) {
-            structures.removeLast();
-          }
-        }
-      }
-
-      final allowWindow = !isBathroom && !isStairs && !isStore && !isCorridor;
-      if (allowWindow) {
-        final biggestSide = math.max(roomW, roomH);
-        int windowCount = 1;
-        if ((isLiving || isBedroom) && biggestSide >= 96) {
-          windowCount = 2;
-        }
-        if (isUtility || roomW < 48 || roomH < 48) {
-          windowCount = 1;
-        }
-
-        final blockedSides = sharedWallSides(room);
-        final preferredSides = <String>[
-          if (isLiving) 'top',
-          if (isBedroom) 'right',
-          if (isKitchen) 'top',
-          if (isStudy) 'right',
-          if (isBalcony) 'top',
-          'right',
-          'top',
-          'left',
-        ];
-        final availableSides = preferredSides
-            .where((side) => !blockedSides.contains(side))
-            .toList();
-        final windowSides = availableSides.isEmpty
-            ? preferredSides
-            : availableSides;
-
-        final usedSides = <String>{};
-        for (int i = 0; i < windowCount; i++) {
-          String side = windowSides.firstWhere(
-            (s) => !usedSides.contains(s),
-            orElse: () => windowSides[i % windowSides.length],
-          );
-          usedSides.add(side);
-
-          final wallLength = (side == 'left' || side == 'right')
-              ? roomH
-              : roomW;
-          final windowLength = (wallLength * 0.28).clamp(14.0, 38.0).toDouble();
-          final align = windowCount == 1 ? 0.5 : (i == 0 ? 0.3 : 0.7);
-
-          addOnWall(
-            type: 'window',
-            side: side,
-            roomX: x,
-            roomY: y,
-            roomW: roomW,
-            roomH: roomH,
-            floor: floor,
-            length: windowLength,
-            align: align,
-          );
-        }
-      }
-
-      final allowPillar =
-          !isBathroom &&
-          !isUtility &&
-          !isStore &&
-          !isBalcony &&
-          !isStairs &&
-          !isCorridor;
-      if (allowPillar && roomW * roomH >= 9000) {
-        const pillarSize = 16.0;
-        structures.add({
-          'type': 'pillar',
-          'x': x + (roomW - pillarSize) / 2,
-          'y': y + (roomH - pillarSize) / 2,
-          'width': pillarSize,
-          'height': pillarSize,
-          'rotation': 0.0,
-          'floor': floor,
-        });
-      }
-    }
-
-    return structures;
+    _plotWidthCtrl.text = '40';
+    _plotDepthCtrl.text = upper ? '75' : '60';
+    _parkingCtrl.text = upper ? '1' : '0';
+    _roadSide = PlanDirection.north;
+    _entranceSide = PlanDirection.north;
+    _vastuEnabled = true;
+    _includeCorridors = true;
+    _preferKitchenDiningAdjacency = true;
+    _preferBedroomBathroomAdjacency = true;
   }
 
   List<RoomType> get _plannerRoomTypes => const [
@@ -3168,6 +1237,16 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
   }) {
     final parsed = int.tryParse(ctrl.text.trim()) ?? fallback;
     return parsed.clamp(min, max);
+  }
+
+  double _ctrlDouble(
+    TextEditingController ctrl, {
+    double fallback = 0,
+    double min = 0,
+    double max = 999,
+  }) {
+    final parsed = double.tryParse(ctrl.text.trim()) ?? fallback;
+    return parsed.clamp(min, max).toDouble();
   }
 
   void _setCtrlInt(
@@ -3243,6 +1322,16 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
       _attachedBathCtrl,
       _ctrlInt(_attachedBathCtrl, max: maxAttached) + delta,
       max: maxAttached,
+    );
+    setState(() {});
+  }
+
+  void _changeParking(int delta) {
+    _setCtrlInt(
+      _parkingCtrl,
+      _ctrlInt(_parkingCtrl, min: 0, max: 8) + delta,
+      min: 0,
+      max: 8,
     );
     setState(() {});
   }
@@ -3412,6 +1501,49 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
     );
   }
 
+  Widget _directionPicker({
+    required String label,
+    required PlanDirection value,
+    required ValueChanged<PlanDirection> onChanged,
+    required IconData icon,
+  }) {
+    return DropdownButtonFormField<PlanDirection>(
+      initialValue: value,
+      decoration: InputDecoration(labelText: label, prefixIcon: Icon(icon)),
+      items: PlanDirection.values
+          .map(
+            (direction) => DropdownMenuItem(
+              value: direction,
+              child: Text(direction.label),
+            ),
+          )
+          .toList(),
+      onChanged: (direction) {
+        if (direction == null) return;
+        setState(() => onChanged(direction));
+      },
+    );
+  }
+
+  Widget _ruleSwitch({
+    required String title,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+    required IconData icon,
+  }) {
+    return SwitchListTile(
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      secondary: Icon(icon, size: 20),
+      title: Text(
+        title,
+        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+      ),
+      value: value,
+      onChanged: (next) => setState(() => onChanged(next)),
+    );
+  }
+
   Widget _roomCountTile(RoomType type, bool darkMode) {
     final count = _countOf(type);
     final name = type.label.replaceAll(' Room', '');
@@ -3488,19 +1620,32 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
 
   void _createAutoPlan() {
     final totalFloors = _ctrlInt(_floorsCtrl, fallback: 1, min: 1, max: 15);
-    final templatePlan = _buildPercentTemplatePlan(totalFloors);
-    if (templatePlan != null) {
-      Navigator.pop(context, templatePlan);
-      return;
-    }
-
-    final rooms = _buildRooms(totalFloors);
-    final structures = _buildAutoStructures(rooms);
-    Navigator.pop(context, {
-      'floors': totalFloors,
-      'rooms': rooms,
-      'structures': structures,
-    });
+    final planner = AutoPlanner(
+      floors: totalFloors,
+      counts: {for (final type in _plannerRoomTypes) type: _countOf(type)},
+      attachedBathrooms: _ctrlInt(_attachedBathCtrl),
+      balconySplit: _balconyPerFloorCtrl.text.trim(),
+      plotWidthFeet: _ctrlDouble(
+        _plotWidthCtrl,
+        fallback: 40,
+        min: 28,
+        max: 80,
+      ),
+      plotDepthFeet: _ctrlDouble(
+        _plotDepthCtrl,
+        fallback: 75,
+        min: 40,
+        max: 120,
+      ),
+      roadSide: _roadSide,
+      entranceSide: _entranceSide,
+      vastuEnabled: _vastuEnabled,
+      parkingSpots: _ctrlInt(_parkingCtrl, min: 0, max: 8),
+      includeCorridors: _includeCorridors,
+      preferKitchenDiningAdjacency: _preferKitchenDiningAdjacency,
+      preferBedroomBathroomAdjacency: _preferBedroomBathroomAdjacency,
+    );
+    Navigator.pop(context, planner.build());
   }
 
   @override
@@ -3523,6 +1668,19 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
     );
     final attachedBath = _ctrlInt(_attachedBathCtrl, max: attachedMax);
     final totalRooms = _totalRoomInputCount();
+    final plotWidth = _ctrlDouble(
+      _plotWidthCtrl,
+      fallback: 40,
+      min: 28,
+      max: 80,
+    );
+    final plotDepth = _ctrlDouble(
+      _plotDepthCtrl,
+      fallback: 75,
+      min: 40,
+      max: 120,
+    );
+    final parking = _ctrlInt(_parkingCtrl, min: 0, max: 8);
 
     return AlertDialog(
       insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
@@ -3622,6 +1780,117 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
                   ),
                   const SizedBox(height: 10),
                   _sectionCard(
+                    title: 'Site Rules',
+                    subtitle: 'Set plot, frontage, access and planning logic',
+                    darkMode: isDark,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final compact = constraints.maxWidth < 520;
+                        final plotFields = [
+                          TextField(
+                            controller: _plotWidthCtrl,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Plot width (ft)',
+                              prefixIcon: Icon(Icons.swap_horiz_outlined),
+                            ),
+                            onChanged: (_) => setState(() {}),
+                          ),
+                          TextField(
+                            controller: _plotDepthCtrl,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Plot depth (ft)',
+                              prefixIcon: Icon(Icons.swap_vert_outlined),
+                            ),
+                            onChanged: (_) => setState(() {}),
+                          ),
+                        ];
+                        final directionFields = [
+                          _directionPicker(
+                            label: 'Road side',
+                            value: _roadSide,
+                            icon: Icons.add_road_outlined,
+                            onChanged: (direction) => _roadSide = direction,
+                          ),
+                          _directionPicker(
+                            label: 'Entrance side',
+                            value: _entranceSide,
+                            icon: Icons.door_front_door_outlined,
+                            onChanged: (direction) => _entranceSide = direction,
+                          ),
+                        ];
+                        final parkingStepper = _numberStepper(
+                          label: 'Parking',
+                          helper: 'Car porch spaces',
+                          value: parking,
+                          min: 0,
+                          max: 8,
+                          icon: Icons.local_parking_outlined,
+                          onMinus: () => _changeParking(-1),
+                          onPlus: () => _changeParking(1),
+                        );
+
+                        Widget pair(List<Widget> children) {
+                          if (compact) {
+                            return Column(
+                              children: [
+                                children[0],
+                                const SizedBox(height: 10),
+                                children[1],
+                              ],
+                            );
+                          }
+                          return Row(
+                            children: [
+                              Expanded(child: children[0]),
+                              const SizedBox(width: 10),
+                              Expanded(child: children[1]),
+                            ],
+                          );
+                        }
+
+                        return Column(
+                          children: [
+                            pair(plotFields),
+                            const SizedBox(height: 10),
+                            pair(directionFields),
+                            const SizedBox(height: 10),
+                            parkingStepper,
+                            const SizedBox(height: 4),
+                            _ruleSwitch(
+                              title: 'Vastu-biased room zones',
+                              value: _vastuEnabled,
+                              icon: Icons.explore_outlined,
+                              onChanged: (next) => _vastuEnabled = next,
+                            ),
+                            _ruleSwitch(
+                              title: 'Add circulation corridor',
+                              value: _includeCorridors,
+                              icon: Icons.linear_scale_outlined,
+                              onChanged: (next) => _includeCorridors = next,
+                            ),
+                            _ruleSwitch(
+                              title: 'Keep kitchen and dining adjacent',
+                              value: _preferKitchenDiningAdjacency,
+                              icon: Icons.table_restaurant_outlined,
+                              onChanged: (next) =>
+                                  _preferKitchenDiningAdjacency = next,
+                            ),
+                            _ruleSwitch(
+                              title: 'Prefer attached/private bathrooms',
+                              value: _preferBedroomBathroomAdjacency,
+                              icon: Icons.bathtub_outlined,
+                              onChanged: (next) =>
+                                  _preferBedroomBathroomAdjacency = next,
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  _sectionCard(
                     title: 'Room Mix',
                     subtitle: 'Adjust room counts with +/- controls',
                     darkMode: isDark,
@@ -3676,6 +1945,22 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
                           value: '$attachedBath',
                           darkMode: isDark,
                         ),
+                        _metricChip(
+                          label: 'Plot',
+                          value:
+                              '${plotWidth.toStringAsFixed(0)} x ${plotDepth.toStringAsFixed(0)} ft',
+                          darkMode: isDark,
+                        ),
+                        _metricChip(
+                          label: 'Front',
+                          value: _entranceSide.label,
+                          darkMode: isDark,
+                        ),
+                        _metricChip(
+                          label: 'Parking',
+                          value: '$parking',
+                          darkMode: isDark,
+                        ),
                       ],
                     ),
                   ),
@@ -3696,6 +1981,401 @@ class _AutoPlanDialogState extends State<_AutoPlanDialog> {
           label: const Text('Generate Plan'),
         ),
       ],
+    );
+  }
+}
+
+class _AiPlanDialog extends StatefulWidget {
+  const _AiPlanDialog();
+
+  @override
+  State<_AiPlanDialog> createState() => _AiPlanDialogState();
+}
+
+class _AiPlanDialogState extends State<_AiPlanDialog> {
+  final TextEditingController _promptCtrl = TextEditingController();
+  bool _loading = false;
+  String? _error;
+
+  static const List<String> _examples = [
+    '3 BHK modern villa on a 40x60 plot with car parking and a balcony',
+    '2 storey house, 2 bedrooms upstairs, living and kitchen downstairs',
+    'Compact 1 BHK flat layout with open kitchen for a 30x50 site',
+    'Vastu-friendly single storey home with pooja room and big living hall',
+  ];
+
+  @override
+  void dispose() {
+    _promptCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _generate() async {
+    final prompt = _promptCtrl.text.trim();
+    if (prompt.isEmpty) {
+      setState(() => _error = 'Describe your dream home first.');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final result = await ApiService.generatePlanWithAI(prompt);
+      if (!mounted) return;
+      final program = result['program'];
+      if (program is! Map) {
+        setState(() {
+          _loading = false;
+          _error = 'Unexpected response from the AI service.';
+        });
+        return;
+      }
+      Navigator.pop(context, {'program': program});
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = error.toString();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final screenWidth = media.size.width;
+    final dialogWidth = math.min(620.0, screenWidth - 40);
+    final cardColor = isDark
+        ? const Color(0xFF17202B).withValues(alpha: 0.86)
+        : Colors.white.withValues(alpha: 0.9);
+
+    return AlertDialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+      titlePadding: const EdgeInsets.fromLTRB(20, 20, 20, 4),
+      contentPadding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
+      title: const Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('AI Designer'),
+          SizedBox(height: 4),
+          Text(
+            'Powered by Google Gemini',
+            style: TextStyle(fontSize: 12.8, fontWeight: FontWeight.w500),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: dialogWidth,
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: _promptCtrl,
+                enabled: !_loading,
+                maxLines: 3,
+                minLines: 2,
+                textCapitalization: TextCapitalization.sentences,
+                decoration: const InputDecoration(
+                  labelText: 'Describe your house',
+                  hintText:
+                      'Example: 2 BHK house with parking on a 40x60 plot, '
+                      'balcony, guest room and pooja room',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'Try an example:',
+                style: TextStyle(
+                  fontSize: 12.4,
+                  fontWeight: FontWeight.w700,
+                  color: isDark
+                      ? const Color(0xFFC7D3E4)
+                      : const Color(0xFF556273),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: _examples
+                    .map(
+                      (example) => ActionChip(
+                        label: Text(example),
+                        labelStyle: const TextStyle(fontSize: 11.5),
+                        onPressed: _loading
+                            ? null
+                            : () {
+                                _promptCtrl.text = example;
+                                setState(() => _error = null);
+                              },
+                      ),
+                    )
+                    .toList(),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFB3261E).withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: const Color(0xFFB3261E).withValues(alpha: 0.5),
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(
+                        Icons.error_outline,
+                        size: 18,
+                        color: Color(0xFFB3261E),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _error!,
+                          style: const TextStyle(fontSize: 12.6),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: cardColor,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: isDark
+                        ? const Color(0xFF5E4B2F)
+                        : const Color(0xFFD8C39B),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.psychology_alt_outlined,
+                      size: 18,
+                      color: isDark
+                          ? const Color(0xFFE5D2AA)
+                          : const Color(0xFF223A55),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'The AI plans rooms fit for your plot and you can '
+                        'still edit everything after generation.',
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.35,
+                          color: isDark
+                              ? const Color(0xFFB8C7D9)
+                              : const Color(0xFF5B6B80),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _loading ? null : () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton.icon(
+          onPressed: _loading ? null : _generate,
+          icon: _loading
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.auto_fix_high_outlined),
+          label: Text(_loading ? 'Designing...' : 'Generate Plan'),
+        ),
+      ],
+    );
+  }
+}
+
+class _DesignListTile extends StatelessWidget {
+  const _DesignListTile({
+    required this.darkMode,
+    required this.design,
+    required this.index,
+    required this.onOpen,
+  });
+
+  final bool darkMode;
+  final PlannerDesignInfo design;
+  final int index;
+  final VoidCallback onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final surface = darkMode ? kCardSurfaceDark : Colors.white;
+    final borderColor = darkMode ? kCardBorderDark : kCardBorderLight;
+    final titleColor = darkMode ? kTitleDark : kTitleLight;
+    final subColor = darkMode
+        ? const Color(0xFFA9B8CC)
+        : const Color(0xFF45515E);
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: InkWell(
+        onTap: onOpen,
+        borderRadius: BorderRadius.circular(20),
+        child: Ink(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: borderColor),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xFF27384E), Color(0xFF1C2C41)],
+                  ),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Icon(
+                  design.id != null
+                      ? Icons.cottage_outlined
+                      : Icons.brush_outlined,
+                  color: Colors.white,
+                  size: 21,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      design.name,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w800,
+                        color: titleColor,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      design.detail,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: subColor),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.chevron_right_rounded,
+                color: darkMode
+                    ? const Color(0xFF8090A5)
+                    : const Color(0xFF9AA6B4),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ProfileMenuTile extends StatelessWidget {
+  const _ProfileMenuTile({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.darkMode,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final bool darkMode;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final titleColor = darkMode ? kTitleDark : kTitleLight;
+    final subColor = darkMode
+        ? const Color(0xFFA9B8CC)
+        : const Color(0xFF45515E);
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(18),
+        child: Ink(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: darkMode ? kCardSurfaceDark : Colors.white,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: darkMode ? kCardBorderDark : kCardBorderLight,
+            ),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: kRoyalGold.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(icon, color: kRoyalGold, size: 20),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800,
+                        color: titleColor,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11.8, color: subColor),
+                    ),
+                  ],
+                ),
+              ),
+              const Icon(Icons.chevron_right_rounded, size: 20),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

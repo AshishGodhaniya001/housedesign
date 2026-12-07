@@ -9,7 +9,7 @@ class SceneExporter {
     required List<WallModel> walls,
     required double wallThickness,
   }) {
-    // ---------- ROOMS (2D → 3D) ----------
+    // ---------- ROOMS (2D -> 3D) ----------
     final room3D = rooms.map((r) {
       return Room3D(
         id: r.customName ?? r.type.name,
@@ -23,12 +23,13 @@ class SceneExporter {
       );
     }).toList();
 
-    // ---------- WALLS (2D → 3D) ----------
+    // ---------- WALLS (2D -> 3D) ----------
     final wall3D = walls.map((w) {
       final dx = w.end.dx - w.start.dx;
       final dz = w.end.dy - w.start.dy;
 
       final length = sqrt(dx * dx + dz * dz);
+      final axis = dx.abs() >= dz.abs() ? 'x' : 'z';
 
       return Wall3D(
         x: min(w.start.dx, w.end.dx),
@@ -37,12 +38,10 @@ class SceneExporter {
         width: length,
         height: rooms.isNotEmpty ? rooms.first.height3D : 3.0,
         thickness: w.thickness,
+        axis: axis,
       );
     }).toList();
 
-    return Scene3D(
-      rooms: room3D,
-      walls: wall3D,
-    );
+    return Scene3D(rooms: room3D, walls: wall3D);
   }
 }

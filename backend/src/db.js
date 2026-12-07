@@ -5,7 +5,8 @@ const Database = require("better-sqlite3");
 const dataDir = path.join(__dirname, "..", "data");
 fs.mkdirSync(dataDir, { recursive: true });
 
-const dbPath = path.join(dataDir, "planner.db");
+const dbPath =
+  process.env.DB_PATH || path.join(dataDir, process.env.DB_NAME || "planner.db");
 const db = new Database(dbPath);
 
 db.pragma("journal_mode = WAL");

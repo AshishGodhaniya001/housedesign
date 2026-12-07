@@ -1,10 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 class SessionStorage {
   static const String _fileName = 'session.json';
+  static const String _tokenKey = 'royalnest.auth.token';
+
+  static const FlutterSecureStorage _secureStorage = FlutterSecureStorage(
+    aOptions: AndroidOptions(),
+  );
 
   static Future<File> _file() async {
     final dir = await getApplicationDocumentsDirectory();
@@ -15,8 +21,9 @@ class SessionStorage {
     required String token,
     required Map<String, dynamic> user,
   }) async {
+    await _secureStorage.write(key: _tokenKey, value: token);
     final file = await _file();
-    await file.writeAsString(jsonEncode({'token': token, 'user': user}));
+    await file.writeAsString(jsonEncode({'user': user}));
   }
 
   static Future<Map<String, dynamic>?> loadSession() async {
@@ -35,8 +42,7 @@ class SessionStorage {
   }
 
   static Future<String?> getToken() async {
-    final session = await loadSession();
-    final token = session?['token'];
+    final token = await _secureStorage.read(key: _tokenKey);
     if (token is String && token.isNotEmpty) {
       return token;
     }
@@ -53,6 +59,7 @@ class SessionStorage {
   }
 
   static Future<void> clearSession() async {
+    await _secureStorage.delete(key: _tokenKey);
     final file = await _file();
     if (await file.exists()) {
       await file.delete();

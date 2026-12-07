@@ -1,21 +1,32 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
 import 'screens/input_screen.dart';
 import 'screens/result_screen.dart';
 import 'screens/startup_screen.dart';
+import 'services/api_service.dart';
+import 'services/theme_controller.dart';
+import 'theme/app_colors.dart';
 
-void main() {
-  runApp(const MyApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await ApiService.loadRuntimeBaseUrl();
+  final controller = ThemeController(ThemeController.fallbackMode());
+  await controller.load();
+  runApp(MyApp(themeController: controller));
 }
 
 class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+  const MyApp({super.key, required this.themeController});
+
+  final ThemeController themeController;
 
   @override
   Widget build(BuildContext context) {
-    const royalNavy = Color(0xFF16202C);
-    const royalGold = Color(0xFFC89E52);
-    const ivory = Color(0xFFF7F1E3);
-    const mist = Color(0xFFECE3D0);
+    const royalNavy = kRoyalNavy;
+    const royalGold = kRoyalGold;
+    const ivory = kIvory;
+    const mist = kMist;
 
     final base = ThemeData(
       useMaterial3: true,
@@ -152,9 +163,9 @@ class MyApp extends StatelessWidget {
       ),
     );
 
-    const deepCharcoal = Color(0xFF0F141B);
-    const darkSurface = Color(0xFF151C25);
-    const darkCard = Color(0xFF1A2430);
+    const deepCharcoal = kDarkCharcoal;
+    const darkSurface = kDarkSurface;
+    const darkCard = kDarkCard;
 
     final darkBase = ThemeData(
       useMaterial3: true,
@@ -218,6 +229,11 @@ class MyApp extends StatelessWidget {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),
             side: const BorderSide(color: royalGold, width: 1.2),
+          ),
+          textStyle: const TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.4,
           ),
         ),
       ),
@@ -286,17 +302,22 @@ class MyApp extends StatelessWidget {
       ),
     );
 
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      title: 'RoyalNest Planner',
-      theme: base,
-      darkTheme: darkBase,
-      themeMode: ThemeMode.dark,
-      routes: {
-        '/': (_) => const StartupScreen(),
-        '/planner': (_) => const InputScreen(),
-        '/result': (_) => const ResultScreen(),
-      },
+    return ChangeNotifierProvider.value(
+      value: themeController,
+      child: Consumer<ThemeController>(
+        builder: (context, controller, _) => MaterialApp(
+          debugShowCheckedModeBanner: false,
+          title: 'RoyalNest Planner',
+          theme: base,
+          darkTheme: darkBase,
+          themeMode: controller.mode,
+          routes: {
+            '/': (_) => const StartupScreen(),
+            '/planner': (_) => const InputScreen(),
+            '/result': (_) => const ResultScreen(),
+          },
+        ),
+      ),
     );
   }
 }

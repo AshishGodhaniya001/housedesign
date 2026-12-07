@@ -8,6 +8,7 @@ const { db, dbPath } = require("./db");
 
 const app = express();
 const PORT = Number(process.env.PORT || 8000);
+const RATE_LIMIT_ENABLED = String(process.env.RATE_LIMIT_ENABLED ?? "true").trim().toLowerCase() !== "false";
 const SESSION_TTL_DAYS = 30;
 const PASSWORD_RESET_TTL_MINUTES = 10;
 const PASSWORD_RESET_OTP_TTL_MINUTES = 10;
@@ -18,6 +19,8 @@ const SMTP_SECURE = String(process.env.SMTP_SECURE || "false") === "true";
 const SMTP_USER = String(process.env.SMTP_USER || "").trim();
 const SMTP_PASS = String(process.env.SMTP_PASS || "").trim();
 const SMTP_FROM = String(process.env.SMTP_FROM || SMTP_USER).trim();
+
+const GEMINI_MODEL = String(process.env.GEMINI_MODEL || "gemini-flash-latest").trim();
 
 const mailTransport =
   MAIL_MODE === "smtp" && SMTP_HOST && SMTP_USER && SMTP_PASS && SMTP_FROM
@@ -35,6 +38,75 @@ const mailTransport =
 app.use(cors());
 app.use(express.json({ limit: "2mb" }));
 
+// --- In-memory rate limiter (zero-dependency) ---
+const rateLimitStore = new Map();
+
+function rateLimit(options) {
+  const {
+    windowMs,
+    max,
+    keyGenerator,
+    error,
+    code = 429,
+    message = "Too many requests. Please try again later.",
+  } = options;
+
+  return function rateLimitMiddleware(req, res, next) {
+    const key = keyGenerator(req);
+    const now = Date.now();
+    let entries = rateLimitStore.get(key);
+
+    if (!entries) {
+      entries = [];
+      rateLimitStore.set(key, entries);
+    }
+
+    const cutoff = now - windowMs;
+    let i = entries.length;
+    while (i--) {
+      if (entries[i] <= cutoff) {
+        entries.splice(i, 1);
+      }
+    }
+
+    if (entries.length >= max) {
+      return res.status(code).json({
+        error: error || message,
+        retryAfter: Math.ceil((Math.min(entries[0] + windowMs, now + windowMs) - now) / 1000),
+      });
+    }
+
+    entries.push(now);
+    next();
+  };
+}
+
+const getClientIp = (req) =>
+  req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
+  req.socket?.remoteAddress ||
+  req.ip ||
+  "unknown";
+
+const noLimit = (req, res, next) => next();
+const limit = (real) => (RATE_LIMIT_ENABLED ? real : noLimit);
+
+const authIpRateLimit = rateLimit({
+  windowMs: 60_000,
+  max: 5,
+  keyGenerator: getClientIp,
+  error: "Too many attempts. Please wait a minute and try again.",
+});
+
+function emailRateLimit(windowMs, max) {
+  return rateLimit({
+    windowMs,
+    max,
+    keyGenerator: (req) =>
+      normalizeEmail(req.body?.email || "") + ":" + getClientIp(req),
+    error: "Too many requests for this email. Please wait before trying again.",
+  });
+}
+
 app.get("/", (_, res) => {
   res.json({
     ok: true,
@@ -45,8 +117,10 @@ app.get("/", (_, res) => {
       "/api/auth/login",
       "/api/auth/forgot-password/send-otp",
       "/api/auth/forgot-password/verify-otp",
-      "/api/auth/forgot-password/reset",
+"/api/auth/forgot-password/reset",
       "/api/layouts",
+      "/api/ai/generate-plan",
+      "/api/ai/edit-plan",
     ],
   });
 });
@@ -246,7 +320,17 @@ app.get("/health", (_, res) => {
   });
 });
 
-app.post("/api/auth/register", (req, res) => {
+// Alias so phone clients that probe `/api/health` still succeed.
+app.get("/api/health", (_, res) => {
+  res.json({
+    ok: true,
+    db: dbPath,
+    auth: true,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.post("/api/auth/register", limit(authIpRateLimit), (req, res) => {
   try {
     const name =
       typeof req.body?.name === "string" && req.body.name.trim().length > 0
@@ -294,7 +378,7 @@ app.post("/api/auth/register", (req, res) => {
   }
 });
 
-app.post("/api/auth/login", (req, res) => {
+app.post("/api/auth/login", limit(authIpRateLimit), (req, res) => {
   const email = normalizeEmail(req.body?.email);
   const password = String(req.body?.password || "").trim();
 
@@ -334,7 +418,7 @@ app.post("/api/auth/login", (req, res) => {
   });
 });
 
-app.post("/api/auth/forgot-password/send-otp", async (req, res) => {
+app.post("/api/auth/forgot-password/send-otp", limit(emailRateLimit(600_000, 3)), async (req, res) => {
   clearExpiredPasswordResetOtps();
   clearExpiredPasswordResetTokens();
 
@@ -381,7 +465,7 @@ app.post("/api/auth/forgot-password/send-otp", async (req, res) => {
   }
 });
 
-app.post("/api/auth/forgot-password/verify-otp", (req, res) => {
+app.post("/api/auth/forgot-password/verify-otp", limit(emailRateLimit(600_000, 10)), (req, res) => {
   clearExpiredPasswordResetOtps();
   clearExpiredPasswordResetTokens();
 
@@ -440,7 +524,7 @@ app.post("/api/auth/forgot-password/verify-otp", (req, res) => {
   });
 });
 
-app.post("/api/auth/forgot-password/reset", (req, res) => {
+app.post("/api/auth/forgot-password/reset", limit(emailRateLimit(600_000, 5)), (req, res) => {
   clearExpiredPasswordResetTokens();
 
   const email = normalizeEmail(req.body?.email);
@@ -686,11 +770,439 @@ app.post("/api/generate", (req, res) => {
   });
 });
 
+const ROOM_TYPE_KEYS = [
+  "bedroom",
+  "kitchen",
+  "bathroom",
+  "living",
+  "dining",
+  "guestRoom",
+  "studyRoom",
+  "poojaRoom",
+  "balcony",
+  "utility",
+  "storeRoom",
+  "garage",
+  "office",
+  "kidsRoom",
+  "stairs",
+  "servantRoom",
+];
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function extractJson(text) {
+  const cleaned = String(text).trim();
+  if (!cleaned) return {};
+
+  const fenced = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : cleaned;
+
+  for (const startChar of ["{", "["]) {
+    const start = candidate.indexOf(startChar);
+    if (start < 0) continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < candidate.length; i++) {
+      const ch = candidate[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === startChar) {
+        depth++;
+      } else if (ch === (startChar === "{" ? "}" : "]")) {
+        depth--;
+        if (depth === 0) {
+          const slice = candidate.slice(start, i + 1);
+          try {
+            return JSON.parse(slice);
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    return {};
+  }
+}
+
+function normalizeSide(value, fallback = "north") {
+  const side = String(value || "")
+    .trim()
+    .toLowerCase();
+  return ["north", "east", "south", "west"].includes(side) ? side : fallback;
+}
+
+function sanitizeProgram(raw) {
+  const program = {
+    floors: clampInt(raw?.floors, 1, 5, 2),
+    plotWidthFeet: clampInt(raw?.plotWidthFeet, 28, 100, 40),
+    plotDepthFeet: clampInt(raw?.plotDepthFeet, 40, 200, 75),
+    roadSide: normalizeSide(raw?.roadSide),
+    entranceSide: normalizeSide(raw?.entranceSide),
+    vastuEnabled: raw?.vastuEnabled !== false,
+    includeCorridors: raw?.includeCorridors !== false,
+    parkingSpots: clampInt(raw?.parkingSpots, 0, 8, 0),
+    summary:
+      typeof raw?.summary === "string" ? raw.summary.slice(0, 500) : "",
+    name: typeof raw?.name === "string" ? raw.name.slice(0, 40) : "AI Design",
+    plotCoveragePct: Number(raw?.plotCoveragePct) || null,
+    totalCarpetSqFt: Number(raw?.totalCarpetSqFt) || null,
+  };
+
+  const counts = {};
+  const rawCounts =
+    raw?.counts && typeof raw.counts === "object" ? raw.counts : {};
+  for (const key of ROOM_TYPE_KEYS) {
+    counts[key] = clampInt(rawCounts[key], 0, 30, 0);
+  }
+  if (counts.living === 0) counts.living = 1;
+  if (counts.kitchen === 0) counts.kitchen = 1;
+  if (counts.bathroom === 0) counts.bathroom = 1;
+  if (program.floors > 1 && counts.stairs === 0) counts.stairs = 1;
+  // Enforce max total rooms
+  const totalRooms = Object.values(counts).reduce((a, b) => a + b, 0);
+  if (totalRooms > 50) {
+    const excess = totalRooms - 50;
+    // Reduce counts proportionally (exclude living/kitchen/bathroom minimums)
+    const reducible = Object.keys(counts).filter(
+      (k) => k !== "living" && k !== "kitchen" && k !== "bathroom" && counts[k] > 0,
+    );
+    for (const key of reducible) {
+      if (excess <= 0) break;
+      const reduceBy = Math.min(counts[key], Math.ceil(excess * (counts[key] / totalRooms)));
+      counts[key] -= reduceBy;
+      excess -= reduceBy;
+    }
+  }
+  program.counts = counts;
+
+  // Structures (optional)
+  if (raw?.structures && Array.isArray(raw.structures)) {
+    program.structures = raw.structures.map(
+      (s) => ({
+        type: s.type && ["door", "window", "pillar", "staircase", "balconyWall"].includes(s.type)
+          ? s.type
+          : "pillar",
+        position: s.position
+          ? {
+              x: Number(s.position.x) || 0,
+              y: Number(s.position.y) || 0,
+              width: Number(s.position.width) || 8,
+              height: Number(s.position.height) || 8,
+            }
+          : { x: 0, y: 0, width: 8, height: 8 },
+      }),
+    );
+  } else {
+    program.structures = [];
+  }
+
+  return program;
+}
+
+const AI_SYSTEM_PROMPT = `You are an expert residential architect. Convert a user's natural-language house request into a compact JSON program for a floor-plan app. Respond with ONLY valid JSON, no markdown.
+
+Rules:
+- floors: 1 to 5.
+- plotWidthFeet: 28 to 100, plotDepthFeet: 40 to 200.
+- roadSide and entranceSide: one of "north","east","south","west".
+- vastuEnabled: true/false for Vastu-compliant zoning. When true, orient main entrance to north/east, master bedroom to southwest, kitchen to southeast.
+- includeCorridors: true/false. When true, ensure minimum 3ft corridors between rooms.
+- parkingSpots: 0 to 8. Provide 1 spot per 40 plot sq.ft, rounded up.
+- counts: an object where keys are from this exact list and values are whole numbers 0 to 30: bedroom, kitchen, bathroom, living, dining, guestRoom, studyRoom, poojaRoom, balcony, utility, storeRoom, garage, office, kidsRoom, stairs, servantRoom. Always include at least 1 living room, 1 kitchen, and at least 1 bathroom. If the request says "BHK", add 2 bathrooms when 3 or more bedrooms. Maximum total rooms (sum of all counts) should not exceed 50.
+- plotCoveragePct: 15 to 40. Calculate as (total room areas / plot area) * 100, rounded to nearest 5. Adjust room sizes to fit.
+- totalCarpetSqFt: approximate total carpet area in sq.ft, calculated from room counts and average sizes: bedroom 120, kitchen 100, bathroom 80, living 200, dining 150, guestRoom 100, poojaRoom 60, balcony 50, utility 80, storeRoom 70, garage 300, office 120, kidsRoom 90, stairs 60, servantRoom 70.
+- summary: 1-2 sentences describing the chosen style, Vastu compliance, and plot optimization.
+- name: short catchy project name max 40 chars.
+- structures: optional array of additional elements. Each structure: type from ["door","window","pillar","staircase","balconyWall"] and position: {x, y, width, height} in canvas pixels (1 foot = 8 pixels).`
+async function generateAiProgram(prompt) {
+  const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not set");
+  }
+  const controller = new AbortController();
+  // Gemini free-tier / cold starts can take 20–40s; keep headroom under the
+  // Flutter client's 60s timeout.
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const response = await fetch(url, {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        systemInstruction: { parts: [{ text: AI_SYSTEM_PROMPT }] },
+        generationConfig: {
+          temperature: 0.4,
+          maxOutputTokens: 2000,
+          responseMimeType: "application/json",
+        },
+      }),
+    });
+
+    const data = await response.json();
+    if (!response.ok) {
+      const message =
+        data?.error?.message || `Gemini request failed (${response.status})`;
+      throw new Error(message);
+    }
+    const raw =
+      data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    if (data?.promptFeedback?.blockReason) {
+      throw new Error("Request was blocked by the model safety filter.");
+    }
+    if (!raw || raw.trim() === "{}") {
+      throw new Error("Gemini returned an empty plan. Try again with a clearer prompt.");
+    }
+    const parsed = extractJson(raw);
+    return sanitizeProgram(parsed);
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      throw new Error(
+        "Gemini timed out after 45s. Check your network or try again."
+      );
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+const aiRateLimit = rateLimit({
+  windowMs: 60_000,
+  max: 6,
+  keyGenerator: getClientIp,
+  error: "Too many AI generations. Please wait a minute.",
+});
+
+function requireGeminiConfigured(res) {
+  if (!String(process.env.GEMINI_API_KEY || "").trim()) {
+    res.status(503).json({
+      error:
+        "AI is not configured on this server. Set GEMINI_API_KEY in backend/.env to enable AI design.",
+    });
+    return false;
+  }
+  return true;
+}
+
+const AI_EDIT_SYSTEM_PROMPT = `You are an expert residential architect editing an existing house program for a floor-plan app.
+You receive the CURRENT program JSON and a user edit instruction.
+Respond with ONLY valid JSON, no markdown.
+
+Output schema (same as generate):
+{
+  "floors": 1-15,
+  "plotWidthFeet": 28-80,
+  "plotDepthFeet": 40-120,
+  "roadSide": "north"|"east"|"south"|"west",
+  "entranceSide": "north"|"east"|"south"|"west",
+  "vastuEnabled": true/false,
+  "includeCorridors": true/false,
+  "parkingSpots": 0-8,
+  "counts": { bedroom, kitchen, bathroom, living, dining, guestRoom, studyRoom, poojaRoom, balcony, utility, storeRoom, garage, office, kidsRoom, stairs },
+  "summary": "1-2 sentences",
+  "name": "short project name",
+  "editSummary": "one short sentence describing what you changed"
+}
+
+Rules:
+- Start from the current program. Only change fields needed for the instruction.
+- Keep unrelated counts/settings the same unless the user asks otherwise.
+- Always keep at least 1 living, 1 kitchen, and 1 bathroom.
+- If the user says "BHK" or bedroom count, update bathroom count sensibly (2+ baths for 3+ bedrooms).
+- roadSide/entranceSide must be lowercase.
+- If the instruction is unclear, make the smallest reasonable change and explain in editSummary.
+- counts keys must be exactly from the list above; values 0-20 integers.`;
+
+async function editAiProgram(prompt, currentProgram) {
+  const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not set");
+  }
+
+  const baseline = sanitizeProgram(currentProgram);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const userPayload = JSON.stringify({
+      instruction: prompt,
+      currentProgram: baseline,
+    });
+    const response = await fetch(url, {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text:
+                  "Edit this house program according to the instruction.\n" +
+                  userPayload,
+              },
+            ],
+          },
+        ],
+        systemInstruction: { parts: [{ text: AI_EDIT_SYSTEM_PROMPT }] },
+        generationConfig: {
+          temperature: 0.35,
+          maxOutputTokens: 2000,
+          responseMimeType: "application/json",
+        },
+      }),
+    });
+
+    const data = await response.json();
+    if (!response.ok) {
+      const message =
+        data?.error?.message || `Gemini request failed (${response.status})`;
+      throw new Error(message);
+    }
+    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    if (data?.promptFeedback?.blockReason) {
+      throw new Error("Request was blocked by the model safety filter.");
+    }
+    if (!raw || raw.trim() === "{}") {
+      throw new Error(
+        "Gemini returned an empty edit. Try a clearer instruction."
+      );
+    }
+    const parsed = extractJson(raw);
+    const program = sanitizeProgram(parsed);
+    const editSummary =
+      typeof parsed?.editSummary === "string" && parsed.editSummary.trim()
+        ? parsed.editSummary.trim().slice(0, 240)
+        : typeof program.summary === "string" && program.summary
+          ? program.summary
+          : "Updated the plan from your instruction.";
+    return { program, editSummary };
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      throw new Error(
+        "Gemini timed out after 45s. Check your network or try again."
+      );
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+app.post("/api/ai/generate-plan", limit(aiRateLimit), async (req, res) => {
+  const prompt =
+    typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+  if (!prompt) {
+    return res.status(400).json({ error: "A text prompt is required." });
+  }
+  if (prompt.length > 2000) {
+    return res
+      .status(400)
+      .json({ error: "Prompt is too long (max 2000 characters)." });
+  }
+  if (!requireGeminiConfigured(res)) return;
+
+  try {
+    const program = await generateAiProgram(prompt);
+    res.json({ ok: true, program });
+  } catch (error) {
+    console.error("[ai/generate-plan]", error.message);
+    res.status(502).json({ error: `AI generation failed: ${error.message}` });
+  }
+});
+
+app.post("/api/ai/edit-plan", limit(aiRateLimit), async (req, res) => {
+  const prompt =
+    typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+  if (!prompt) {
+    return res.status(400).json({ error: "An edit instruction is required." });
+  }
+  if (prompt.length > 2000) {
+    return res
+      .status(400)
+      .json({ error: "Instruction is too long (max 2000 characters)." });
+  }
+  if (!requireGeminiConfigured(res)) return;
+
+  try {
+    const currentProgram =
+      req.body?.currentProgram && typeof req.body.currentProgram === "object"
+        ? req.body.currentProgram
+        : {};
+    const { program, editSummary } = await editAiProgram(
+      prompt,
+      currentProgram
+    );
+    res.json({ ok: true, program, editSummary });
+  } catch (error) {
+    console.error("[ai/edit-plan]", error.message);
+    res.status(502).json({ error: `AI edit failed: ${error.message}` });
+  }
+});
+
 app.use((error, _, res, __) => {
   console.error(error);
   res.status(500).json({ error: "Internal server error" });
 });
 
-app.listen(PORT, () => {
-  console.log(`Backend API listening on http://localhost:${PORT}`);
-});
+if (require.main === module) {
+  const os = require("os");
+
+  function lanIPv4Addresses() {
+    const out = [];
+    const nets = os.networkInterfaces();
+    for (const entries of Object.values(nets)) {
+      if (!entries) continue;
+      for (const entry of entries) {
+        if (entry.family === "IPv4" && !entry.internal) {
+          out.push(entry.address);
+        }
+      }
+    }
+    return out;
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    const lan = lanIPv4Addresses();
+    console.log(`Backend API listening on http://0.0.0.0:${PORT}`);
+    console.log(`Local:   http://localhost:${PORT}`);
+    if (lan.length === 0) {
+      console.log(
+        "LAN:     (no IPv4 found) — connect phone & PC to the same Wi‑Fi"
+      );
+    } else {
+      for (const ip of lan) {
+        console.log(`Phone:   http://${ip}:${PORT}/api`);
+      }
+      console.log(
+        "Tip: In the app → Server settings, paste one Phone URL above (or just the IP)."
+      );
+    }
+  });
+}
+
+module.exports = { app, db, dbPath, sanitizeProgram };

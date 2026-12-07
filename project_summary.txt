@@ -1,0 +1,92 @@
+# RoyalNest Planner: Project Summary
+
+## 1. High-Level Overview
+
+**Project Name:** RoyalNest Planner
+
+**Description:** RoyalNest Planner is a comprehensive house design application that empowers users to create, visualize, and manage floor plans. It offers a cross-platform experience, developed with a Flutter frontend and a Node.js backend. The application is designed to be user-friendly, catering to both novice and experienced users by providing multiple design modes: a manual "Blank Canvas", a guided "Auto Planner", and an innovative "AI Designer" powered by Google Gemini.
+
+**Core Features:**
+-   **Multi-Platform:** Built with Flutter for a consistent experience across web, mobile, and desktop.
+-   **Flexible Design Modes:**
+    -   **Manual Mode:** A 2D canvas for users to draw and edit rooms freely.
+    -   **Auto Planner:** A wizard that generates a layout based on user-defined parameters like the number of floors and rooms.
+    -   **AI Designer:** A cutting-edge feature that translates natural language descriptions into a structured floor plan using the Google Gemini API.
+-   **2D and 3D Visualization:** Users can edit plans in a 2D view and instantly preview them in an interactive 3D isometric representation.
+-   **Cloud-Enabled:** Optional user authentication allows for saving, loading, and managing designs in the cloud, ensuring access across devices.
+-   **Offline Support:** The application is functional without a backend connection, allowing for local saving and loading of designs.
+-   **Export Functionality:** Plans can be exported to PDF and image formats.
+
+## 2. Technology Stack
+
+### Frontend
+-   **Framework:** Flutter
+-   **Language:** Dart
+-   **State Management:** Provider
+-   **Key Libraries:**
+    -   `http`: For API communication.
+    -   `provider`: For state management.
+    -   `pdf` & `printing`: For PDF export.
+    -   `shared_preferences`: For local session and settings storage.
+
+### Backend
+-   **Framework:** Node.js with Express.js
+-   **Language:** JavaScript
+-   **Database:** SQLite (`better-sqlite3`)
+-   **Key Libraries:**
+    -   `express`: For the web server and REST API.
+    -   `better-sqlite3`: For database interaction.
+    -   `nodemailer`: For sending OTP emails for password resets.
+    -   `dotenv`: For managing environment variables.
+    -   `cors`: For enabling Cross-Origin Resource Sharing.
+-   **AI Integration:** Google Gemini API for the AI Designer feature.
+
+## 3. Architecture
+
+### Frontend Architecture
+The Flutter application follows a well-structured, feature-oriented architecture:
+-   **`main.dart`:** The app's entry point, responsible for setting up themes, routes, and global services.
+-   **`screens/`:** Contains the main UI screens of the app, such as the `InputScreen` (the main dashboard), `ResultScreen` (the 2D/3D editor), and `StartupScreen`.
+-   **`services/`:** Houses the application's core services:
+    -   `api_service.dart`: Manages all HTTP requests to the backend. It includes a robust mechanism for resolving the backend URL, trying multiple candidates (runtime, build-time, platform-defaults) to ensure connectivity in various environments.
+    -   `auto_planner.dart`: Contains the logic for the "Auto Planner" feature.
+    -   `layout_storage.dart`: Handles saving and loading layouts to the local device storage.
+    -   `session_storage.dart`: Manages user authentication tokens and user data locally.
+-   **`controllers/`:** Includes controllers like `room_controller.dart`, which encapsulate the business logic for manipulating floor plan elements (e.g., moving, resizing, collision detection, undo/redo).
+-   **`models/`:** Defines the data models for the application, such as `RoomModel` and `StructureModel`.
+-   **`widgets/`:** Contains reusable UI components, like `AuthDialog`, `InputLandingCards`, and various custom buttons and cards.
+-   **`theme/`:** Defines the application's visual style, including a sophisticated color scheme for both light and dark modes with a "royal" aesthetic (navy, gold, ivory).
+
+### Backend Architecture
+The Node.js backend is a monolithic Express.js application providing a RESTful API.
+-   **`server.js`:** The main server file. It defines all API endpoints, middleware, and business logic.
+    -   **REST API:** Exposes endpoints for authentication (`/api/auth`), layout management (`/api/layouts`), and AI plan generation (`/api/ai/generate-plan`).
+    -   **Authentication:** Implements a token-based authentication system with password hashing and salting. It handles registration, login, logout, and a secure "forgot password" flow using OTPs sent via email.
+    -   **Database Interaction:** Directly interacts with the database using the `better-sqlite3` library.
+    -   **AI Integration:** The `/api/ai/generate-plan` endpoint takes a user's prompt, formats it with a detailed system prompt, and sends it to the Google Gemini API. It then sanitizes the AI's JSON response before sending it back to the client.
+-   **`db.js`:** Responsible for initializing the SQLite database and creating the schema if it doesn't exist. It defines tables for `users`, `sessions`, `layouts`, and password reset tokens/OTPs.
+
+## 4. Key Features in Detail
+
+### AI Designer
+This feature is a major highlight of the project. A user can type a description like "A 3 BHK modern villa on a 40x60 plot with car parking and a balcony".
+1.  The Flutter app sends this prompt to the backend's `/api/ai/generate-plan` endpoint.
+2.  The backend server, configured with a `GEMINI_API_KEY`, forwards this prompt to the Google Gemini API. It includes a carefully crafted `systemInstruction` that tells the AI to act as an expert residential architect and respond with a specific JSON structure.
+3.  The backend receives the JSON response from Gemini, sanitizes it to ensure it adheres to the expected format and constraints, and then sends this structured "program" back to the Flutter app.
+4.  The Flutter app's `AutoPlanner` service then uses this program to construct the floor plan, which is immediately ready for editing.
+
+### 2D Editor
+-   **Canvas:** A grid-based canvas where users can add, move, and resize rooms.
+-   **Room Controller:** The `RoomController` class manages all interactions on the canvas. It ensures that rooms snap to the grid, do not overlap with pillars, and stay within the canvas boundaries.
+-   **Undo/Redo:** A history of room states is maintained to allow for undo and redo operations.
+-   **Structures:** Users can add structural elements like doors, windows, and pillars to their design.
+
+### Authentication and Cloud Storage
+-   **Secure Auth:** The backend provides secure user registration and login. Passwords are never stored in plain text.
+-   **Session Management:** Sessions are managed via bearer tokens with a defined TTL.
+-   **Cloud CRUD:** Authenticated users can perform full CRUD (Create, Read, Update, Delete) operations on their layouts. The layouts are stored in the SQLite database on the server.
+-   **Seamless Experience:** The app gracefully handles both authenticated and guest users. A guest user's work can be saved locally, and upon logging in, they can access their cloud-saved designs.
+
+## 5. Project Summary for Research Paper
+
+RoyalNest Planner is an innovative, cross-platform house design tool that bridges the gap between professional CAD software and consumer-friendly applications. Developed using Flutter for the frontend and a Node.js backend, it offers a rich feature set including manual 2D editing, interactive 3D visualization, and robust cloud storage capabilities. A standout feature is its "AI Designer," which leverages the Google Gemini large language model to interpret natural language descriptions and automatically generate complex floor plans. This not only democratizes the design process but also serves as a powerful starting point for users' creativity. The system's architecture is designed for scalability and maintainability, with a clear separation of concerns between the frontend UI, business logic, and backend services. The backend provides a secure REST API for user authentication, data persistence using SQLite, and acts as a gateway to the Gemini AI service. The project successfully demonstrates the integration of modern mobile development, backend services, and cutting-edge AI to create a practical and powerful design tool.

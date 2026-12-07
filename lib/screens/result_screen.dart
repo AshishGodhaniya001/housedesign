@@ -15,11 +15,16 @@ import '../models/room_model.dart';
 import '../models/structure_model.dart';
 import '../models/wall_model.dart';
 import '../services/api_service.dart';
+import '../services/auto_planner.dart';
 import '../services/layout_storage.dart';
+import '../services/plan_report.dart';
 import '../services/scene_exporter.dart';
 import '../services/session_storage.dart';
+import '../theme/app_colors.dart';
 import '../utils/pdf_exporter.dart';
+import '../widgets/ai_edit_chat_sheet.dart';
 import '../widgets/editable_floor_view.dart';
+import '../widgets/plan_report_sheet.dart';
 import 'preview_3d_screen.dart';
 
 enum _TopAction {
@@ -28,6 +33,7 @@ enum _TopAction {
   zoomIn,
   zoomOut,
   zoomReset,
+  fitToScreen,
   togglePanMode,
   exportPdf,
   exportPng,
@@ -37,6 +43,10 @@ enum _TopAction {
   toggleUnit,
   export3d,
   preview3d,
+  report,
+  inspect,
+  duplicate,
+  tidy,
 }
 
 class ResultScreen extends StatefulWidget {
@@ -46,11 +56,15 @@ class ResultScreen extends StatefulWidget {
   State<ResultScreen> createState() => _ResultScreenState();
 }
 
-class _ResultScreenState extends State<ResultScreen> {
+class _ResultScreenState extends State<ResultScreen>
+    with TickerProviderStateMixin {
+  static const double _rulerStrip = 24.0;
+
   final GlobalKey _repaintKey = GlobalKey();
   final GlobalKey<EditableFloorViewState> _editorKey =
       GlobalKey<EditableFloorViewState>();
   final TransformationController _zoomController = TransformationController();
+  TabController? _floorTabController;
 
   double wallThickness = 6.0;
   bool useMeters = false;
@@ -62,18 +76,65 @@ class _ResultScreenState extends State<ResultScreen> {
   int currentFloor = 0;
   bool _initialized = false;
   Size _canvasSize = const Size(360, 640);
+  Size _viewportSize = Size.zero;
   double _zoomLevel = 1.0;
   bool _panMode = false;
+  bool _didAutoFit = false;
   int? _currentLayoutId;
   String? _currentLayoutName;
+  Map<String, dynamic>? _planSite;
+  Map<String, dynamic>? _aiProgram;
   final List<_LayoutSnapshot> _undoHistory = [];
   final List<_LayoutSnapshot> _redoHistory = [];
   _LayoutSnapshot? _lastCommittedSnapshot;
+  String? _lastSavedSignature;
 
   @override
   void dispose() {
+    _floorTabController?.removeListener(_onFloorTabChanged);
+    _floorTabController?.dispose();
     _zoomController.dispose();
     super.dispose();
+  }
+
+  void _onFloorTabChanged() {
+    final controller = _floorTabController;
+    if (controller == null || controller.indexIsChanging) return;
+    final tabs = floors;
+    final index = controller.index;
+    if (index < 0 || index >= tabs.length) return;
+    if (currentFloor == tabs[index]) return;
+    setState(() {
+      currentFloor = tabs[index];
+      _rebuildWalls();
+    });
+  }
+
+  void _syncFloorTabController(List<int> tabs) {
+    if (tabs.isEmpty) return;
+    final desired = tabs.indexOf(currentFloor);
+    final index = (desired < 0 ? 0 : desired).clamp(0, tabs.length - 1);
+
+    final controller = _floorTabController;
+    if (controller == null || controller.length != tabs.length) {
+      final next = TabController(
+        length: tabs.length,
+        vsync: this,
+        initialIndex: index,
+      )..addListener(_onFloorTabChanged);
+      _floorTabController = next;
+      if (controller != null) {
+        controller.removeListener(_onFloorTabChanged);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          controller.dispose();
+        });
+      }
+      return;
+    }
+
+    if (controller.index != index && !controller.indexIsChanging) {
+      controller.animateTo(index);
+    }
   }
 
   List<int> get floors {
@@ -104,6 +165,7 @@ class _ResultScreenState extends State<ResultScreen> {
     bool autoOpen3d = false;
     int? requestedLayoutId;
     String? requestedLayoutName;
+    Map<String, dynamic>? rawSite;
     final rawRooms = <Map<String, dynamic>>[];
     final rawStructures = <Map<String, dynamic>>[];
 
@@ -114,6 +176,14 @@ class _ResultScreenState extends State<ResultScreen> {
       requestedLayoutId = (map['layoutId'] as num?)?.toInt();
       final rawLayoutName = map['layoutName'];
       requestedLayoutName = rawLayoutName?.toString();
+      if (map['site'] is Map) {
+        rawSite = (map['site'] as Map).map((k, v) => MapEntry(k.toString(), v));
+      }
+      if (map['aiProgram'] is Map) {
+        _aiProgram = (map['aiProgram'] as Map).map(
+          (k, v) => MapEntry(k.toString(), v),
+        );
+      }
       final roomData = map['rooms'];
       final structureData = map['structures'];
       if (roomData is List) {
@@ -219,9 +289,11 @@ class _ResultScreenState extends State<ResultScreen> {
     currentFloor = floorLevels.first;
     _currentLayoutId = requestedLayoutId;
     _currentLayoutName = requestedLayoutName;
+    _planSite = rawSite;
     _initialized = true;
     _rebuildWalls();
     _lastCommittedSnapshot = _captureLayoutSnapshot();
+    _lastSavedSignature = _lastCommittedSnapshot?.signature;
 
     if (autoOpen3d) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -229,6 +301,12 @@ class _ResultScreenState extends State<ResultScreen> {
         _open3DPreview();
       });
     }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _didAutoFit) return;
+      _didAutoFit = true;
+      _fitToScreen();
+    });
   }
 
   RoomType _roomTypeFromRaw(
@@ -245,23 +323,31 @@ class _ResultScreenState extends State<ResultScreen> {
     return _roomTypeFromName(fallbackName);
   }
 
+  static const List<(String, RoomType)> _typeKeywords = [
+    ('kitchen', RoomType.kitchen),
+    ('bath', RoomType.bathroom),
+    ('living', RoomType.living),
+    ('hall', RoomType.living),
+    ('dining', RoomType.dining),
+    ('guest', RoomType.guestRoom),
+    ('study', RoomType.studyRoom),
+    ('pooja', RoomType.poojaRoom),
+    ('mandir', RoomType.poojaRoom),
+    ('balcony', RoomType.balcony),
+    ('utility', RoomType.utility),
+    ('store', RoomType.storeRoom),
+    ('garage', RoomType.garage),
+    ('office', RoomType.office),
+    ('kids', RoomType.kidsRoom),
+    ('stair', RoomType.stairs),
+    ('bed', RoomType.bedroom),
+  ];
+
   RoomType _roomTypeFromName(String name) {
     final n = name.toLowerCase();
-    if (n.contains('kitchen')) return RoomType.kitchen;
-    if (n.contains('bath')) return RoomType.bathroom;
-    if (n.contains('living') || n.contains('hall')) return RoomType.living;
-    if (n.contains('dining')) return RoomType.dining;
-    if (n.contains('guest')) return RoomType.guestRoom;
-    if (n.contains('study')) return RoomType.studyRoom;
-    if (n.contains('pooja') || n.contains('mandir')) return RoomType.poojaRoom;
-    if (n.contains('balcony')) return RoomType.balcony;
-    if (n.contains('utility')) return RoomType.utility;
-    if (n.contains('store')) return RoomType.storeRoom;
-    if (n.contains('garage')) return RoomType.garage;
-    if (n.contains('office')) return RoomType.office;
-    if (n.contains('kids')) return RoomType.kidsRoom;
-    if (n.contains('stair')) return RoomType.stairs;
-    if (n.contains('bed')) return RoomType.bedroom;
+    for (final (keyword, type) in _typeKeywords) {
+      if (n.contains(keyword)) return type;
+    }
     return RoomType.other;
   }
 
@@ -339,6 +425,24 @@ class _ResultScreenState extends State<ResultScreen> {
     if (floor == 2) return '2nd';
     if (floor == 3) return '3rd';
     return '${floor}th';
+  }
+
+  PreferredSizeWidget _floorTabBar(List<int> tabs) {
+    final controller = _floorTabController;
+    return PreferredSize(
+      preferredSize: const Size.fromHeight(44),
+      child: controller == null
+          ? const SizedBox(height: 44)
+          : TabBar(
+              controller: controller,
+              isScrollable: true,
+              tabAlignment: TabAlignment.start,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              indicatorSize: TabBarIndicatorSize.label,
+              dividerColor: Colors.transparent,
+              tabs: tabs.map((f) => _FloorTab(label: _floorLabel(f))).toList(),
+            ),
+    );
   }
 
   Future<void> _addFloor() async {
@@ -668,6 +772,54 @@ class _ResultScreenState extends State<ResultScreen> {
     _lastCommittedSnapshot = currentSnapshot;
   }
 
+  void _markCurrentLayoutSaved() {
+    _lastSavedSignature = _captureLayoutSnapshot().signature;
+  }
+
+  bool get _hasUnsavedChanges {
+    final saved = _lastSavedSignature;
+    if (saved == null) return false;
+    return saved != _captureLayoutSnapshot().signature;
+  }
+
+  Future<bool> _confirmDiscardChanges() async {
+    if (!_hasUnsavedChanges) return true;
+    final discard = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Leave editor?'),
+        content: const Text(
+          'You have unsaved changes. Save before leaving, or discard them.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Stay'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Discard'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              final navigator = Navigator.of(context);
+              final saved = await _saveLayout();
+              if (saved) navigator.pop(true);
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    return discard == true;
+  }
+
+  Future<void> _handleBackNavigation() async {
+    final canLeave = await _confirmDiscardChanges();
+    if (!mounted || !canLeave) return;
+    Navigator.of(context).pop();
+  }
+
   bool get _canUndo => _undoHistory.isNotEmpty;
   bool get _canRedo => _redoHistory.isNotEmpty;
 
@@ -716,9 +868,166 @@ class _ResultScreenState extends State<ResultScreen> {
     setState(() => _applyZoom(1.0));
   }
 
-  void _export3DJson() {
+  bool get _hasRoomSelection =>
+      _editorKey.currentState?.inspectorHasSelection ?? false;
+
+  void _fitToScreen() {
+    final viewport = _viewportSize;
+    if (viewport.width <= 0 || viewport.height <= 0) return;
+
+    double minX = double.infinity;
+    double minY = double.infinity;
+    double maxX = double.negativeInfinity;
+    double maxY = double.negativeInfinity;
+
+    for (final r in roomsOfCurrentFloor) {
+      minX = math.min(minX, r.x);
+      minY = math.min(minY, r.y);
+      maxX = math.max(maxX, r.x + r.width);
+      maxY = math.max(maxY, r.y + r.height);
+    }
+    for (final s in structuresOfCurrentFloor) {
+      minX = math.min(minX, s.x);
+      minY = math.min(minY, s.y);
+      maxX = math.max(maxX, s.x + s.width);
+      maxY = math.max(maxY, s.y + s.height);
+    }
+
+    if (minX > maxX || minY > maxY) {
+      _zoomReset();
+      return;
+    }
+
+    const margin = 72.0;
+    final safeRect = Rect.fromLTWH(
+      18,
+      18,
+      math.max(120.0, viewport.width - 36),
+      math.max(160.0, viewport.height - 84.0),
+    );
+    final contentWidth = maxX - minX + (margin * 2);
+    final contentHeight = maxY - minY + (margin * 2);
+    final scale = math
+        .min(safeRect.width / contentWidth, safeRect.height / contentHeight)
+        .clamp(0.4, 3.0);
+    final centerX = minX + (maxX - minX) / 2;
+    final centerY = minY + (maxY - minY) / 2;
+    final tx = safeRect.center.dx - scale * centerX;
+    final ty = safeRect.center.dy - scale * centerY;
+
+    setState(() {
+      _zoomLevel = scale;
+      _zoomController.value = Matrix4.identity()
+        ..translateByDouble(tx, ty, 0, 1)
+        ..scaleByDouble(scale, scale, 1, 1);
+    });
+  }
+
+  void _duplicateSelectedRoom() {
+    final state = _editorKey.currentState;
+    if (state == null || !state.inspectorHasSelection) {
+      _showMessage('Select a room to duplicate');
+      return;
+    }
+    final source = state.inspectorRoom!;
+    RoomModel? copy;
+    setState(() {
+      copy = source.copy()
+        ..name = '${source.name} Copy'
+        ..customName = '${source.customName ?? source.name} Copy';
+      final position = RoomController.findAutoPosition(
+        rooms: rooms,
+        width: copy!.width,
+        height: copy!.height,
+        floor: currentFloor,
+        canvas: _canvasSize,
+      );
+      copy!.x = position.dx;
+      copy!.y = position.dy;
+      rooms.add(copy!);
+      _rebuildWalls();
+    });
+    _recordLayoutChange();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _editorKey.currentState?.selectRoom(copy!);
+    });
+  }
+
+  void _tidyCurrentFloor() {
+    if (roomsOfCurrentFloor.isEmpty) {
+      _showMessage('Nothing to tidy on this floor');
+      return;
+    }
+    setState(() {
+      const gap = 24.0;
+      const startX = 24.0;
+      const startY = 24.0;
+      var cursorX = startX;
+      var cursorY = startY;
+      var maxRowHeight = 0.0;
+      final maxWidth = math.max(120.0, _canvasSize.width - startX * 2);
+
+      for (final room in roomsOfCurrentFloor) {
+        if (cursorX + room.width > maxWidth && cursorX > startX) {
+          cursorX = startX;
+          cursorY += maxRowHeight + gap;
+          maxRowHeight = 0;
+        }
+        room
+          ..x = cursorX
+          ..y = cursorY;
+        cursorX += room.width + gap;
+        maxRowHeight = math.max(maxRowHeight, room.height);
+      }
+      _rebuildWalls();
+    });
+    _recordLayoutChange();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _fitToScreen();
+    });
+  }
+
+  Future<void> _openRoomInspector() async {
+    final state = _editorKey.currentState;
+    if (state == null || !state.inspectorHasSelection) {
+      _showMessage('Select a room on the canvas first');
+      return;
+    }
+    final room = state.inspectorRoom!;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      backgroundColor: Theme.of(context).brightness == Brightness.dark
+          ? const Color(0xFF121C28)
+          : const Color(0xFFFBF6EA),
+      builder: (_) => _RoomInspectorSheet(
+        room: room,
+        useMeters: useMeters,
+        onChanged: () {
+          final editor = _editorKey.currentState;
+          if (editor != null) {
+            editor.commitInspectorEdit();
+          } else {
+            setState(() => _rebuildWalls());
+            _recordLayoutChange();
+          }
+        },
+        onDelete: () {
+          final editor = _editorKey.currentState;
+          editor?.deleteInspectorSelection();
+        },
+        onDuplicate: () => _duplicateSelectedRoom(),
+      ),
+    );
+  }
+
+  Future<void> _export3DJson() async {
     final scene = SceneExporter.buildScene(
-      rooms: rooms,
+      rooms: roomsOfCurrentFloor,
       walls: wallsOfCurrentFloor,
       wallThickness: wallThickness,
     );
@@ -727,6 +1036,239 @@ class _ResultScreenState extends State<ResultScreen> {
       '  ',
     ).convert(scene.toJson());
     debugPrint(jsonString);
+
+    try {
+      final directory = await getApplicationDocumentsDirectory();
+      final exportDirectory = Directory(
+        '${directory.path}${Platform.pathSeparator}exports',
+      );
+
+      if (!await exportDirectory.exists()) {
+        await exportDirectory.create(recursive: true);
+      }
+
+      final file = File(
+        '${exportDirectory.path}${Platform.pathSeparator}scene_floor_$currentFloor.json',
+      );
+      await file.writeAsString(jsonString);
+
+      _showMessage('3D JSON exported to ${file.path}');
+    } catch (_) {
+      _showMessage('3D JSON exported to debug console');
+    }
+  }
+
+  Map<String, dynamic> _programFromCurrentLayout() {
+    final counts = <String, int>{};
+    for (final type in RoomType.values) {
+      if (type == RoomType.other) continue;
+      counts[type.name] = rooms.where((r) => r.type == type).length;
+    }
+
+    final site = _planSite ?? const <String, dynamic>{};
+    final base = _aiProgram == null
+        ? <String, dynamic>{}
+        : Map<String, dynamic>.from(_aiProgram!);
+
+    return {
+      ...base,
+      'floors': floors.length,
+      'plotWidthFeet':
+          (base['plotWidthFeet'] as num?)?.toDouble() ??
+          (site['plotWidthFeet'] as num?)?.toDouble() ??
+          40,
+      'plotDepthFeet':
+          (base['plotDepthFeet'] as num?)?.toDouble() ??
+          (site['plotDepthFeet'] as num?)?.toDouble() ??
+          75,
+      'roadSide': (base['roadSide'] ?? site['roadSide'] ?? 'north').toString(),
+      'entranceSide':
+          (base['entranceSide'] ??
+                  site['entranceSide'] ??
+                  site['roadSide'] ??
+                  'north')
+              .toString(),
+      'vastuEnabled': base.containsKey('vastuEnabled')
+          ? base['vastuEnabled'] != false
+          : site['vastuEnabled'] != false,
+      'includeCorridors': base.containsKey('includeCorridors')
+          ? base['includeCorridors'] != false
+          : site['includeCorridors'] != false,
+      'parkingSpots':
+          (base['parkingSpots'] as num?)?.toInt() ??
+          (site['parkingSpots'] as num?)?.toInt() ??
+          0,
+      'counts': counts,
+      'name': (base['name'] ?? _currentLayoutName ?? 'My Design').toString(),
+      'summary': (base['summary'] ?? '').toString(),
+    };
+  }
+
+  PlanDirection _planDirectionFromName(String? name) {
+    final key = (name ?? 'north').trim().toLowerCase();
+    return PlanDirection.values.firstWhere(
+      (d) => d.name == key,
+      orElse: () => PlanDirection.north,
+    );
+  }
+
+  List<RoomModel> _roomsFromPlanMaps(List<Map<String, dynamic>> rawRooms) {
+    return rawRooms.map((r) {
+      final roomName = (r['name'] ?? 'Room').toString();
+      final type = _roomTypeFromRaw(r, fallbackName: roomName);
+      final floor = ((r['floor'] as num?)?.toInt() ?? 0).clamp(0, 100);
+      final rawWidth = (r['width'] as num?)?.toDouble() ?? 12;
+      final rawHeight = (r['height'] as num?)?.toDouble() ?? 10;
+      final width = rawWidth <= 30 ? rawWidth * 8 : rawWidth;
+      final height = rawHeight <= 30 ? rawHeight * 8 : rawHeight;
+      return RoomModel(
+        name: roomName,
+        type: type,
+        x: (r['x'] as num?)?.toDouble() ?? 20,
+        y: (r['y'] as num?)?.toDouble() ?? 20,
+        width: width,
+        height: height,
+        floor: floor,
+        customName: (r['customName'] as String?)?.trim().isNotEmpty == true
+            ? (r['customName'] as String).trim()
+            : null,
+      );
+    }).toList();
+  }
+
+  List<StructureModel> _structuresFromPlanMaps(
+    List<Map<String, dynamic>> rawStructures,
+  ) {
+    return rawStructures.map((s) {
+      final typeName = (s['type'] ?? 'door').toString();
+      final type = StructureType.values.firstWhere(
+        (e) => e.name == typeName,
+        orElse: () => StructureType.door,
+      );
+      return StructureModel(
+        type: type,
+        x: (s['x'] as num?)?.toDouble() ?? 20,
+        y: (s['y'] as num?)?.toDouble() ?? 20,
+        width: (s['width'] as num?)?.toDouble() ?? 40,
+        height: (s['height'] as num?)?.toDouble() ?? wallThickness,
+        floor: (s['floor'] as num?)?.toInt() ?? 0,
+        rotation: (s['rotation'] as num?)?.toDouble() ?? 0,
+      );
+    }).toList();
+  }
+
+  Future<String> _applyAiEditInstruction(String prompt) async {
+    final currentProgram = _programFromCurrentLayout();
+    final result = await ApiService.editPlanWithAI(
+      prompt: prompt,
+      currentProgram: currentProgram,
+    );
+    final programRaw = result['program'];
+    if (programRaw is! Map) {
+      throw Exception('Unexpected response from the AI edit service.');
+    }
+    final program = programRaw.map((k, v) => MapEntry(k.toString(), v));
+    final editSummary =
+        (result['editSummary'] ?? program['summary'] ?? 'Plan updated.')
+            .toString();
+
+    if (!mounted) return editSummary;
+    _rebuildFromProgram(program);
+    return editSummary;
+  }
+
+  void _rebuildFromProgram(Map<String, dynamic> program) {
+    final counts = <RoomType, int>{};
+    final rawCounts = program['counts'] is Map
+        ? (program['counts'] as Map).map((k, v) => MapEntry(k.toString(), v))
+        : <String, dynamic>{};
+    for (final type in RoomType.values) {
+      if (type == RoomType.other) continue;
+      final raw = rawCounts[type.name];
+      counts[type] = raw is num ? raw.toInt().clamp(0, 99) : 0;
+    }
+
+    final planner = AutoPlanner(
+      floors: (program['floors'] as num?)?.toInt() ?? floors.length,
+      counts: counts,
+      plotWidthFeet: (program['plotWidthFeet'] as num?)?.toDouble() ?? 40,
+      plotDepthFeet: (program['plotDepthFeet'] as num?)?.toDouble() ?? 75,
+      roadSide: _planDirectionFromName(program['roadSide']?.toString()),
+      entranceSide: _planDirectionFromName(program['entranceSide']?.toString()),
+      vastuEnabled: program['vastuEnabled'] != false,
+      includeCorridors: program['includeCorridors'] != false,
+      parkingSpots: (program['parkingSpots'] as num?)?.toInt() ?? 0,
+    );
+    final plan = planner.build();
+
+    final rawRooms = <Map<String, dynamic>>[];
+    final roomData = plan['rooms'];
+    if (roomData is List) {
+      for (final item in roomData) {
+        if (item is Map) {
+          rawRooms.add(item.map((k, v) => MapEntry(k.toString(), v)));
+        }
+      }
+    }
+
+    final rawStructures = <Map<String, dynamic>>[];
+    final structureData = plan['structures'];
+    if (structureData is List) {
+      for (final item in structureData) {
+        if (item is Map) {
+          rawStructures.add(item.map((k, v) => MapEntry(k.toString(), v)));
+        }
+      }
+    }
+
+    final nextRooms = _roomsFromPlanMaps(rawRooms);
+    final nextStructures = _structuresFromPlanMaps(rawStructures);
+    final nextFloors = List.generate(
+      math.max((plan['floors'] as num?)?.toInt() ?? 1, 1),
+      (i) => i,
+    );
+    for (final room in nextRooms) {
+      if (!nextFloors.contains(room.floor)) nextFloors.add(room.floor);
+    }
+    nextFloors.sort();
+
+    Map<String, dynamic>? nextSite;
+    if (plan['site'] is Map) {
+      nextSite = (plan['site'] as Map).map((k, v) => MapEntry(k.toString(), v));
+    }
+
+    _undoHistory.add(_captureLayoutSnapshot());
+    _redoHistory.clear();
+
+    setState(() {
+      rooms = nextRooms;
+      structures = nextStructures;
+      floorLevels = nextFloors;
+      currentFloor = nextFloors.contains(currentFloor)
+          ? currentFloor
+          : nextFloors.first;
+      _planSite = nextSite;
+      _aiProgram = Map<String, dynamic>.from(program);
+      if (program['name'] is String &&
+          (program['name'] as String).trim().isNotEmpty) {
+        _currentLayoutName = (program['name'] as String).trim();
+      }
+      _rebuildWalls();
+    });
+    _lastCommittedSnapshot = _captureLayoutSnapshot();
+    _editorKey.currentState?.clearSelection();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _fitToScreen();
+    });
+  }
+
+  Future<void> _openAiEditChat() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => AiEditChatSheet(onSubmit: _applyAiEditInstruction),
+    );
   }
 
   void _showMessage(String message) {
@@ -781,34 +1323,58 @@ class _ResultScreenState extends State<ResultScreen> {
   }
 
   Future<bool> _loadLocalLayout() async {
-    final loaded = await LayoutStorage.load();
-    if (loaded.isEmpty) return false;
+    final loaded = await LayoutStorage.loadLayout();
+    if (loaded == null || loaded.rooms.isEmpty) return false;
 
     setState(() {
-      rooms = loaded;
-      structures = [];
-      floorLevels = {...rooms.map((e) => e.floor)}.toList()..sort();
+      rooms = loaded.rooms;
+      structures = loaded.structures;
+      floorLevels = {
+        ...loaded.floorLevels,
+        ...rooms.map((e) => e.floor),
+        ...structures.map((e) => e.floor),
+      }.toList()..sort();
       if (floorLevels.isEmpty) {
         floorLevels = [0];
       }
-      currentFloor = floors.first;
+      currentFloor = floorLevels.contains(loaded.currentFloor)
+          ? loaded.currentFloor
+          : floors.first;
       _currentLayoutId = null;
-      _currentLayoutName = null;
+      _currentLayoutName = loaded.name;
+      wallThickness = loaded.wallThickness;
+      useMeters = loaded.useMeters;
       _rebuildWalls();
     });
     _recordLayoutChange();
+    _markCurrentLayoutSaved();
     return true;
   }
 
-  Future<void> _saveLayout({bool forceCreate = false}) async {
+  Future<void> _saveLocalLayout() async {
+    await LayoutStorage.saveLayout(
+      LocalLayout(
+        rooms: rooms,
+        structures: structures,
+        floorLevels: floors,
+        currentFloor: currentFloor,
+        name: _currentLayoutName ?? _buildLayoutName(),
+        wallThickness: wallThickness,
+        useMeters: useMeters,
+      ),
+    );
+  }
+
+  Future<bool> _saveLayout({bool forceCreate = false}) async {
     final token = await _cloudToken();
     final roomsJson = rooms.map((e) => e.toJson()).toList();
     final structuresJson = structures.map((e) => e.toJson()).toList();
 
     if (token == null) {
-      await LayoutStorage.save(rooms);
+      await _saveLocalLayout();
+      _markCurrentLayoutSaved();
       _showMessage('Not logged in. Saved locally.');
-      return;
+      return true;
     }
 
     final initialName = _currentLayoutName ?? _buildLayoutName();
@@ -817,7 +1383,7 @@ class _ResultScreenState extends State<ResultScreen> {
         : _currentLayoutName;
 
     if (requestedName == null || requestedName.trim().isEmpty) {
-      return;
+      return false;
     }
 
     try {
@@ -835,6 +1401,7 @@ class _ResultScreenState extends State<ResultScreen> {
               (updated['id'] as num?)?.toInt() ?? _currentLayoutId;
           _currentLayoutName = (updated['name'] ?? requestedName).toString();
         });
+        _markCurrentLayoutSaved();
         _showMessage('Updated layout #${updated['id']}');
       } else {
         final created = await ApiService.saveLayout(
@@ -848,12 +1415,15 @@ class _ResultScreenState extends State<ResultScreen> {
           _currentLayoutId = (created['id'] as num?)?.toInt();
           _currentLayoutName = (created['name'] ?? requestedName).toString();
         });
+        _markCurrentLayoutSaved();
         _showMessage('Saved to database (#${created['id']})');
       }
-      return;
+      return true;
     } catch (_) {
-      await LayoutStorage.save(rooms);
+      await _saveLocalLayout();
+      _markCurrentLayoutSaved();
       _showMessage('Cloud save failed. Saved locally.');
+      return true;
     }
   }
 
@@ -1006,6 +1576,7 @@ class _ResultScreenState extends State<ResultScreen> {
             _currentLayoutId = selectedId;
             _currentLayoutName = (payload['name'] ?? selectedName).toString();
           });
+          _markCurrentLayoutSaved();
           _showMessage('Loaded layout #$selectedId');
           return;
         }
@@ -1094,11 +1665,21 @@ class _ResultScreenState extends State<ResultScreen> {
       context,
       MaterialPageRoute(
         builder: (_) => Preview3DScreen(
-          rooms: rooms,
-          structures: structures,
+          rooms: roomsOfCurrentFloor,
+          structures: structuresOfCurrentFloor,
           wallThickness: wallThickness,
         ),
       ),
+    );
+  }
+
+  void _openPlanReport() {
+    final report = computePlanReport(rooms: rooms, site: _planSite);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => PlanReportSheet(report: report),
     );
   }
 
@@ -1148,6 +1729,61 @@ class _ResultScreenState extends State<ResultScreen> {
         ),
       ),
       PopupMenuItem<_TopAction>(
+        value: _TopAction.fitToScreen,
+        height: 64,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: _MenuActionTile(
+          icon: Icons.fit_screen_rounded,
+          title: 'Fit Plan to Screen',
+          subtitle: 'Center and frame the whole floor',
+          accentColor: const Color(0xFF7BC7A8),
+        ),
+      ),
+      PopupMenuItem<_TopAction>(
+        value: _TopAction.tidy,
+        height: 64,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: _MenuActionTile(
+          icon: Icons.grid_view_rounded,
+          title: 'Tidy Layout',
+          subtitle: 'Re-arrange this floor into a neat grid',
+          accentColor: kRoyalGold,
+        ),
+      ),
+      const PopupMenuDivider(height: 10),
+      const PopupMenuItem<_TopAction>(
+        enabled: false,
+        height: 36,
+        padding: EdgeInsets.fromLTRB(16, 6, 16, 6),
+        child: _MenuSectionLabel('Edit Selection'),
+      ),
+      PopupMenuItem<_TopAction>(
+        value: _TopAction.inspect,
+        enabled: _hasRoomSelection,
+        height: 64,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: _MenuActionTile(
+          icon: Icons.tune,
+          title: 'Inspect Room',
+          subtitle: 'Name, type, and exact size controls',
+          accentColor: const Color(0xFF7EA3D1),
+          trailingLabel: _hasRoomSelection ? 'EDIT' : 'NONE',
+        ),
+      ),
+      PopupMenuItem<_TopAction>(
+        value: _TopAction.duplicate,
+        enabled: _hasRoomSelection,
+        height: 64,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: _MenuActionTile(
+          icon: Icons.copy_rounded,
+          title: 'Duplicate Room',
+          subtitle: 'Add a copy of the selected room',
+          accentColor: const Color(0xFFB58CFF),
+          trailingLabel: _hasRoomSelection ? 'COPY' : 'NONE',
+        ),
+      ),
+      PopupMenuItem<_TopAction>(
         value: _TopAction.togglePanMode,
         height: 64,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
@@ -1188,7 +1824,9 @@ class _ResultScreenState extends State<ResultScreen> {
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
         child: _MenuActionTile(
           icon: Icons.cloud_upload_rounded,
-          title: _currentLayoutId == null ? 'Save to Cloud' : 'Update Cloud Save',
+          title: _currentLayoutId == null
+              ? 'Save to Cloud'
+              : 'Update Cloud Save',
           subtitle: _currentLayoutId == null
               ? 'Create a synced copy of this layout'
               : 'Overwrite the current synced layout',
@@ -1258,7 +1896,26 @@ class _ResultScreenState extends State<ResultScreen> {
           icon: Icons.data_object_rounded,
           title: 'Export 3D JSON',
           subtitle: 'Download scene data for external use',
-          accentColor: const Color(0xFFC89E52),
+          accentColor: kRoyalGold,
+        ),
+      ),
+      const PopupMenuDivider(height: 14),
+      const PopupMenuItem<_TopAction>(
+        enabled: false,
+        height: 36,
+        padding: EdgeInsets.fromLTRB(16, 6, 16, 6),
+        child: _MenuSectionLabel('Insights'),
+      ),
+      PopupMenuItem<_TopAction>(
+        value: _TopAction.report,
+        height: 64,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: _MenuActionTile(
+          icon: Icons.analytics_rounded,
+          title: 'Plan Report',
+          subtitle: 'Areas, coverage and live diagnostics',
+          accentColor: const Color(0xFFB58CFF),
+          trailingLabel: 'LIVE',
         ),
       ),
     ];
@@ -1280,6 +1937,18 @@ class _ResultScreenState extends State<ResultScreen> {
         break;
       case _TopAction.zoomReset:
         _zoomReset();
+        break;
+      case _TopAction.fitToScreen:
+        _fitToScreen();
+        break;
+      case _TopAction.inspect:
+        _openRoomInspector();
+        break;
+      case _TopAction.duplicate:
+        _duplicateSelectedRoom();
+        break;
+      case _TopAction.tidy:
+        _tidyCurrentFloor();
         break;
       case _TopAction.togglePanMode:
         setState(() => _panMode = !_panMode);
@@ -1308,120 +1977,108 @@ class _ResultScreenState extends State<ResultScreen> {
       case _TopAction.preview3d:
         _open3DPreview();
         break;
+      case _TopAction.report:
+        _openPlanReport();
+        break;
     }
   }
 
-  List<Widget> _buildAppBarActions(bool compact, bool darkMode) {
-    final historyActions = [
-      Padding(
-        padding: const EdgeInsets.only(right: 4),
-        child: _TopBarHistoryCluster(
-          darkMode: darkMode,
-          canUndo: _canUndo,
-          canRedo: _canRedo,
-          onUndo: _undoLayout,
-          onRedo: _redoLayout,
-        ),
-      ),
-    ];
-
-    if (compact) {
-      return historyActions;
-    }
-
+  List<Widget> _buildAppBarActions(bool darkMode) {
+    final compact = MediaQuery.sizeOf(context).width < 390;
     return [
-      ...historyActions,
-      IconButton(
-        tooltip: 'Add Floor',
-        icon: const Icon(Icons.add_box),
-        onPressed: _addFloor,
-      ),
-      IconButton(
-        tooltip: 'Zoom Out',
-        icon: const Icon(Icons.zoom_out),
-        onPressed: _zoomOut,
-      ),
-      IconButton(
-        tooltip: 'Zoom In',
-        icon: const Icon(Icons.zoom_in),
-        onPressed: _zoomIn,
-      ),
-      IconButton(
-        tooltip: _panMode ? 'Editing Mode' : 'Move Screen Mode',
-        icon: Icon(_panMode ? Icons.pan_tool_alt : Icons.pan_tool_outlined),
-        onPressed: () => setState(() => _panMode = !_panMode),
-      ),
-      IconButton(
-        tooltip: 'Reset Zoom',
-        icon: const Icon(Icons.center_focus_strong),
-        onPressed: _zoomReset,
-      ),
-      IconButton(icon: const Icon(Icons.picture_as_pdf), onPressed: _exportPDF),
-      IconButton(icon: const Icon(Icons.save), onPressed: _saveLayout),
-      IconButton(
-        tooltip: 'Save As',
-        icon: const Icon(Icons.save_as),
-        onPressed: () => _saveLayout(forceCreate: true),
-      ),
-      IconButton(
-        icon: const Icon(Icons.folder_open),
-        onPressed: _loadSavedLayout,
-      ),
-      IconButton(icon: const Icon(Icons.download), onPressed: _exportPNG),
-      IconButton(
-        icon: Text(
-          useMeters ? 'm' : 'ft',
-          style: const TextStyle(fontWeight: FontWeight.bold),
+      if (!compact)
+        Padding(
+          padding: const EdgeInsets.only(right: 2),
+          child: _TopBarHistoryCluster(
+            darkMode: darkMode,
+            canUndo: _canUndo,
+            canRedo: _canRedo,
+            onUndo: _undoLayout,
+            onRedo: _redoLayout,
+          ),
         ),
-        onPressed: () => setState(() => useMeters = !useMeters),
-      ),
-      IconButton(icon: const Icon(Icons.view_in_ar), onPressed: _export3DJson),
-      IconButton(
-        icon: const Icon(Icons.threed_rotation),
-        onPressed: _open3DPreview,
+      Padding(
+        padding: const EdgeInsets.only(right: 8),
+        child: _CompactMenuButton(
+          darkMode: darkMode,
+          onSelected: _handleMenuAction,
+          itemBuilder: () => _buildOverflowMenuItems(Theme.of(context)),
+        ),
       ),
     ];
   }
 
-  Widget _buildCompactToolbar(ThemeData theme) {
+  Widget _buildEditorToolbar(ThemeData theme) {
     return SizedBox(
-      height: 70,
-      child: SingleChildScrollView(
+      height: 52,
+      child: ListView(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        child: Row(
-          children: [
-            _ToolbarPrimaryAction(
-              tooltip: 'Add Floor',
-              icon: Icons.library_add_rounded,
-              label: 'Add Floor',
-              onPressed: _addFloor,
-            ),
-            _ToolbarIconAction(
-              tooltip: 'Zoom Out',
-              icon: Icons.zoom_out_rounded,
-              onPressed: _zoomOut,
-            ),
-            _ToolbarIconAction(
-              tooltip: 'Zoom In',
-              icon: Icons.zoom_in_rounded,
-              onPressed: _zoomIn,
-            ),
-            _ToolbarIconAction(
-              tooltip: _panMode ? 'Editing Mode' : 'Move Screen Mode',
-              icon: _panMode
-                  ? Icons.pan_tool_alt_rounded
-                  : Icons.pan_tool_outlined,
-              highlighted: _panMode,
-              onPressed: () => setState(() => _panMode = !_panMode),
-            ),
-            _CompactMenuButton(
-              darkMode: theme.brightness == Brightness.dark,
-              onSelected: _handleMenuAction,
-              itemBuilder: () => _buildOverflowMenuItems(theme),
-            ),
-          ],
-        ),
+        padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+        children: [
+          _ToolbarPrimaryAction(
+            tooltip: 'Add Floor',
+            icon: Icons.library_add_rounded,
+            label: 'Floor',
+            onPressed: _addFloor,
+          ),
+          _ToolbarIconAction(
+            tooltip: 'Zoom Out',
+            icon: Icons.zoom_out_rounded,
+            onPressed: _zoomOut,
+          ),
+          _ToolbarIconAction(
+            tooltip: 'Zoom In',
+            icon: Icons.zoom_in_rounded,
+            onPressed: _zoomIn,
+          ),
+          _ToolbarIconAction(
+            tooltip: 'Fit View',
+            icon: Icons.fit_screen_rounded,
+            onPressed: _fitToScreen,
+          ),
+          _ToolbarIconAction(
+            tooltip: 'Reset Zoom',
+            icon: Icons.center_focus_strong_rounded,
+            onPressed: _zoomReset,
+          ),
+          _ToolbarIconAction(
+            tooltip: _panMode ? 'Switch to Edit Mode' : 'Switch to Pan Mode',
+            icon: _panMode
+                ? Icons.pan_tool_alt_rounded
+                : Icons.pan_tool_outlined,
+            highlighted: _panMode,
+            onPressed: () => setState(() => _panMode = !_panMode),
+          ),
+          _ToolbarIconAction(
+            tooltip: useMeters
+                ? 'Units: meters (tap for feet)'
+                : 'Units: feet (tap for meters)',
+            icon: Icons.straighten_rounded,
+            label: useMeters ? 'm' : 'ft',
+            onPressed: () => setState(() => useMeters = !useMeters),
+          ),
+          _ToolbarIconAction(
+            tooltip: 'Inspect Selection',
+            icon: Icons.tune_rounded,
+            highlighted: _hasRoomSelection,
+            onPressed: _openRoomInspector,
+          ),
+          _ToolbarIconAction(
+            tooltip: 'Duplicate Selection',
+            icon: Icons.copy_rounded,
+            onPressed: _duplicateSelectedRoom,
+          ),
+          _ToolbarIconAction(
+            tooltip: 'Plan Report',
+            icon: Icons.analytics_rounded,
+            onPressed: _openPlanReport,
+          ),
+          _ToolbarIconAction(
+            tooltip: '3D Preview',
+            icon: Icons.threed_rotation_rounded,
+            onPressed: _open3DPreview,
+          ),
+        ],
       ),
     );
   }
@@ -1490,60 +2147,59 @@ class _ResultScreenState extends State<ResultScreen> {
 
   @override
   Widget build(BuildContext context) {
-    _rebuildWalls();
     final tabs = floors;
-    final compactTopBar = MediaQuery.of(context).size.width < 430;
+    _syncFloorTabController(tabs);
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final layoutTitle = (_currentLayoutName ?? '').trim();
+    final appBarTitle = layoutTitle.isEmpty ? '2D Floor Editor' : layoutTitle;
+    final compactChrome = MediaQuery.sizeOf(context).width < 390;
 
-    return DefaultTabController(
-      length: tabs.length,
+    return PopScope<Object?>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) return;
+        _handleBackNavigation();
+      },
       child: Scaffold(
         appBar: AppBar(
-          title: compactTopBar
-              ? const Text('2D Floor Editor')
-              : const Text('2D Floor Editor'),
-          toolbarHeight: compactTopBar ? 60 : kToolbarHeight,
-          titleSpacing: compactTopBar ? 12 : NavigationToolbar.kMiddleSpacing,
-          bottom: compactTopBar
-              ? PreferredSize(
-                  preferredSize: const Size.fromHeight(122),
-                  child: Column(
-                    children: [
-                      _buildCompactToolbar(Theme.of(context)),
-                      TabBar(
-                        isScrollable: true,
-                        tabAlignment: TabAlignment.start,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        indicatorSize: TabBarIndicatorSize.label,
-                        dividerColor: Colors.transparent,
-                        onTap: (i) => setState(() => currentFloor = tabs[i]),
-                        tabs: tabs
-                            .map((f) => _FloorTab(label: _floorLabel(f)))
-                            .toList(),
-                      ),
-                    ],
-                  ),
-                )
-              : TabBar(
-                  isScrollable: true,
-                  tabAlignment: TabAlignment.start,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  indicatorSize: TabBarIndicatorSize.label,
-                  dividerColor: Colors.transparent,
-                  onTap: (i) => setState(() => currentFloor = tabs[i]),
-                  tabs: tabs
-                      .map((f) => _FloorTab(label: _floorLabel(f)))
-                      .toList(),
-                ),
-          actions: _buildAppBarActions(compactTopBar, isDark),
+          leading: IconButton(
+            tooltip: 'Back',
+            icon: const Icon(Icons.arrow_back_rounded),
+            onPressed: _handleBackNavigation,
+          ),
+          title: Text(
+            appBarTitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: compactChrome
+                ? const TextStyle(fontSize: 19, fontWeight: FontWeight.w800)
+                : null,
+          ),
+          titleSpacing: 8,
+          actions: _buildAppBarActions(isDark),
+          bottom: PreferredSize(
+            preferredSize: const Size.fromHeight(96),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildEditorToolbar(Theme.of(context)),
+                _floorTabBar(tabs),
+              ],
+            ),
+          ),
         ),
         body: LayoutBuilder(
           builder: (_, constraints) {
+            final editorViewport = Size(
+              math.max(1.0, constraints.maxWidth - _rulerStrip),
+              math.max(1.0, constraints.maxHeight - _rulerStrip),
+            );
             final workspaceSize = Size(
-              constraints.maxWidth * 1.8,
-              constraints.maxHeight * 1.8,
+              editorViewport.width * 1.8,
+              editorViewport.height * 1.8,
             );
             _canvasSize = workspaceSize;
+            _viewportSize = editorViewport;
 
             return Container(
               decoration: BoxDecoration(
@@ -1565,50 +2221,41 @@ class _ResultScreenState extends State<ResultScreen> {
               ),
               child: Column(
                 children: [
-                  Container(
-                    margin: const EdgeInsets.fromLTRB(10, 10, 10, 6),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: isDark
-                          ? const Color(0xFF17212C).withValues(alpha: 0.92)
-                          : Colors.white.withValues(alpha: 0.74),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
-                        color: isDark
-                            ? const Color(0xFF5C4A2E)
-                            : const Color(0xFFD9C7A4),
-                      ),
-                    ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 8, 10, 4),
                     child: Row(
                       children: [
                         Icon(
-                          Icons.workspace_premium,
-                          size: 18,
+                          _panMode
+                              ? Icons.pan_tool_alt_rounded
+                              : Icons.edit_rounded,
+                          size: 16,
                           color: isDark
                               ? const Color(0xFFE8D0A1)
                               : const Color(0xFF253448),
                         ),
-                        const SizedBox(width: 8),
-                        Text(
-                          _panMode
-                              ? 'Move Screen Mode Active'
-                              : 'Edit Mode Active',
-                          style: TextStyle(
-                            fontWeight: FontWeight.w700,
-                            fontSize: 12.8,
-                            color: isDark
-                                ? const Color(0xFFD7E0EB)
-                                : const Color(0xFF223447),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            _panMode
+                                ? 'Pan mode - drag the canvas'
+                                : 'Edit mode - drag rooms',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 12.5,
+                              color: isDark
+                                  ? const Color(0xFFD7E0EB)
+                                  : const Color(0xFF223447),
+                            ),
                           ),
                         ),
-                        const Spacer(),
                         Text(
-                          'Zoom ${_zoomLevel.toStringAsFixed(1)}x',
+                          '${_zoomLevel.toStringAsFixed(1)}x',
                           style: TextStyle(
-                            fontWeight: FontWeight.w700,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 12.5,
                             color: isDark
                                 ? const Color(0xFFF1D7A0)
                                 : const Color(0xFF243447),
@@ -1618,84 +2265,92 @@ class _ResultScreenState extends State<ResultScreen> {
                     ),
                   ),
                   Expanded(
-                    child: RepaintBoundary(
-                      key: _repaintKey,
-                      child: InteractiveViewer(
-                        transformationController: _zoomController,
-                        minScale: 0.4,
-                        maxScale: 6.0,
-                        constrained: false,
-                        boundaryMargin: const EdgeInsets.all(800),
-                        clipBehavior: Clip.none,
-                        panEnabled: _panMode,
-                        scaleEnabled: true,
-                        child: SizedBox(
-                          width: workspaceSize.width,
-                          height: workspaceSize.height,
-                          child: Stack(
-                            children: [
-                              IgnorePointer(
-                                ignoring: _panMode,
-                                child: EditableFloorView(
-                                  key: _editorKey,
-                                  rooms: roomsOfCurrentFloor,
-                                  structures: structuresOfCurrentFloor,
-                                  walls: wallsOfCurrentFloor,
-                                  canvasSize: _canvasSize,
-                                  darkMode: isDark,
-                                  onDeleteRoom: (room) {
-                                    setState(() {
-                                      rooms.remove(room);
-                                      _rebuildWalls();
-                                    });
-                                    _recordLayoutChange();
-                                  },
-                                  onDeleteStructure: (structure) {
-                                    setState(() {
-                                      structures.remove(structure);
-                                      _rebuildWalls();
-                                    });
-                                    _recordLayoutChange();
-                                  },
-                                  onLayoutChanged: () {
-                                    setState(() {
-                                      _rebuildWalls();
-                                    });
-                                    _recordLayoutChange();
-                                  },
-                                  useMeters: useMeters,
-                                  wallThickness: wallThickness,
+                    child: Stack(
+                      clipBehavior: Clip.hardEdge,
+                      children: [
+                        Positioned.fill(
+                          left: _rulerStrip,
+                          top: _rulerStrip,
+                          child: RepaintBoundary(
+                            key: _repaintKey,
+                            child: InteractiveViewer(
+                              transformationController: _zoomController,
+                              minScale: 0.4,
+                              maxScale: 6.0,
+                              constrained: false,
+                              boundaryMargin: const EdgeInsets.all(800),
+                              clipBehavior: Clip.hardEdge,
+                              panEnabled: _panMode,
+                              scaleEnabled: true,
+                              child: SizedBox(
+                                width: workspaceSize.width,
+                                height: workspaceSize.height,
+                                child: Stack(
+                                  children: [
+                                    IgnorePointer(
+                                      ignoring: _panMode,
+                                      child: EditableFloorView(
+                                        key: _editorKey,
+                                        rooms: roomsOfCurrentFloor,
+                                        structures: structuresOfCurrentFloor,
+                                        walls: wallsOfCurrentFloor,
+                                        canvasSize: _canvasSize,
+                                        darkMode: isDark,
+                                        onDeleteRoom: (room) {
+                                          setState(() {
+                                            rooms.remove(room);
+                                            _rebuildWalls();
+                                          });
+                                          _recordLayoutChange();
+                                        },
+                                        onDeleteStructure: (structure) {
+                                          setState(() {
+                                            structures.remove(structure);
+                                            _rebuildWalls();
+                                          });
+                                          _recordLayoutChange();
+                                        },
+                                        onLayoutChanged: () {
+                                          setState(() {
+                                            _rebuildWalls();
+                                          });
+                                          _recordLayoutChange();
+                                        },
+                                        useMeters: useMeters,
+                                        wallThickness: wallThickness,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              if (_panMode)
-                                Positioned(
-                                  left: 10,
-                                  top: 10,
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 6,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: Colors.black.withValues(
-                                        alpha: 0.6,
-                                      ),
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: const Text(
-                                      'Drag To Move Workspace',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                            ],
+                            ),
                           ),
                         ),
-                      ),
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: ListenableBuilder(
+                              listenable: _zoomController,
+                              builder: (_, _) => CustomPaint(
+                                painter: _PlanRulerPainter(
+                                  controller: _zoomController,
+                                  useMeters: useMeters,
+                                  darkMode: isDark,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        Positioned(
+                          left: _rulerStrip + 10,
+                          bottom: 14,
+                          child: _PlanHudChip(
+                            controller: _zoomController,
+                            useMeters: useMeters,
+                            darkMode: isDark,
+                            onFit: _fitToScreen,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
@@ -1703,10 +2358,70 @@ class _ResultScreenState extends State<ResultScreen> {
             );
           },
         ),
-        floatingActionButton: FloatingActionButton.extended(
-          onPressed: _showAddMenu,
-          icon: const Icon(Icons.add),
-          label: const Text('Add'),
+        bottomNavigationBar: _EditorBottomActionBar(
+          darkMode: isDark,
+          onAiEdit: _openAiEditChat,
+          onAdd: _showAddMenu,
+        ),
+      ),
+    );
+  }
+}
+
+class _EditorBottomActionBar extends StatelessWidget {
+  const _EditorBottomActionBar({
+    required this.darkMode,
+    required this.onAiEdit,
+    required this.onAdd,
+  });
+
+  final bool darkMode;
+  final VoidCallback onAiEdit;
+  final VoidCallback onAdd;
+
+  @override
+  Widget build(BuildContext context) {
+    final background = darkMode
+        ? const Color(0xFF0D1420)
+        : const Color(0xFFFFFBF4);
+    final border = darkMode ? const Color(0xFF2A3A4F) : const Color(0xFFE4D6BA);
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: background,
+        border: Border(top: BorderSide(color: border)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: onAiEdit,
+                  icon: const Icon(Icons.auto_awesome_rounded, size: 19),
+                  label: const Text('AI Edit'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFFE2C170),
+                    foregroundColor: const Color(0xFF141007),
+                    minimumSize: const Size.fromHeight(48),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: onAdd,
+                  icon: const Icon(Icons.add_rounded, size: 20),
+                  label: const Text('Add Room'),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size.fromHeight(48),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1731,45 +2446,35 @@ class _ToolbarPrimaryAction extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Padding(
-      padding: const EdgeInsets.only(left: 12, right: 2, top: 8, bottom: 8),
+      padding: const EdgeInsets.only(right: 6),
       child: Tooltip(
         message: tooltip,
         child: Material(
           color: Colors.transparent,
           child: InkWell(
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(14),
             onTap: onPressed,
             child: Ink(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                   colors: isDark
                       ? const [Color(0xFF25364A), Color(0xFF1A2838)]
                       : const [Color(0xFF22344A), Color(0xFF17283B)],
                 ),
-                borderRadius: BorderRadius.circular(16),
+                borderRadius: BorderRadius.circular(14),
                 border: Border.all(color: const Color(0xFFD7B56D)),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.18),
-                    blurRadius: 12,
-                    offset: const Offset(0, 4),
-                  ),
-                ],
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Icon(
-                    Icons.library_add_rounded,
-                    size: 18,
-                    color: Color(0xFFE8C77E),
-                  ),
-                  const SizedBox(width: 8),
+                  Icon(icon, size: 17, color: const Color(0xFFE8C77E)),
+                  const SizedBox(width: 6),
                   Text(
                     label,
                     style: const TextStyle(
-                      fontSize: 13.2,
+                      fontSize: 12.5,
                       fontWeight: FontWeight.w800,
                       color: Color(0xFFF7EFD8),
                     ),
@@ -1801,28 +2506,25 @@ class _TopBarHistoryCluster extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(left: 8, top: 8, bottom: 8),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _TopBarMiniAction(
-            tooltip: 'Undo',
-            icon: Icons.undo_rounded,
-            onPressed: onUndo,
-            darkMode: darkMode,
-            enabled: canUndo,
-          ),
-          const SizedBox(width: 6),
-          _TopBarMiniAction(
-            tooltip: 'Redo',
-            icon: Icons.redo_rounded,
-            onPressed: onRedo,
-            darkMode: darkMode,
-            enabled: canRedo,
-          ),
-        ],
-      ),
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _TopBarMiniAction(
+          tooltip: 'Undo',
+          icon: Icons.undo_rounded,
+          onPressed: onUndo,
+          darkMode: darkMode,
+          enabled: canUndo,
+        ),
+        const SizedBox(width: 4),
+        _TopBarMiniAction(
+          tooltip: 'Redo',
+          icon: Icons.redo_rounded,
+          onPressed: onRedo,
+          darkMode: darkMode,
+          enabled: canRedo,
+        ),
+      ],
     );
   }
 }
@@ -1846,7 +2548,9 @@ class _TopBarMiniAction extends StatelessWidget {
   Widget build(BuildContext context) {
     final fillColor = !enabled
         ? (darkMode ? const Color(0xFF111B27) : const Color(0xFFF5EFE4))
-        : (darkMode ? const Color(0xFF172433) : Colors.white.withValues(alpha: 0.92));
+        : (darkMode
+              ? const Color(0xFF172433)
+              : Colors.white.withValues(alpha: 0.92));
     final borderColor = !enabled
         ? (darkMode ? const Color(0xFF334355) : const Color(0xFFE2D6BD))
         : (darkMode ? const Color(0xFF4A5B70) : const Color(0xFFD8C39D));
@@ -1862,8 +2566,8 @@ class _TopBarMiniAction extends StatelessWidget {
           borderRadius: BorderRadius.circular(14),
           onTap: enabled ? onPressed : null,
           child: Ink(
-            width: 40,
-            height: 40,
+            width: 42,
+            height: 42,
             decoration: BoxDecoration(
               color: fillColor,
               borderRadius: BorderRadius.circular(14),
@@ -1892,19 +2596,24 @@ class _ToolbarIconAction extends StatelessWidget {
     required this.icon,
     required this.onPressed,
     this.highlighted = false,
+    this.label,
   });
 
   final String tooltip;
   final IconData icon;
   final VoidCallback onPressed;
   final bool highlighted;
+  final String? label;
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final iconColor = highlighted
+        ? const Color(0xFFE8C77E)
+        : (isDark ? const Color(0xFFF0E4CF) : const Color(0xFF203247));
 
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 8),
+      padding: const EdgeInsets.only(right: 4),
       child: Tooltip(
         message: tooltip,
         child: Material(
@@ -1913,8 +2622,11 @@ class _ToolbarIconAction extends StatelessWidget {
             borderRadius: BorderRadius.circular(14),
             onTap: onPressed,
             child: Ink(
-              width: 40,
               height: 40,
+              width: label == null ? 40 : null,
+              padding: label == null
+                  ? EdgeInsets.zero
+                  : const EdgeInsets.symmetric(horizontal: 10),
               decoration: BoxDecoration(
                 color: highlighted
                     ? const Color(0xFFD7B56D).withValues(alpha: 0.16)
@@ -1930,14 +2642,23 @@ class _ToolbarIconAction extends StatelessWidget {
                             : const Color(0xFFD8C39D)),
                 ),
               ),
-              child: Icon(
-                icon,
-                size: 19,
-                color: highlighted
-                    ? const Color(0xFFE8C77E)
-                    : (isDark
-                          ? const Color(0xFFF0E4CF)
-                          : const Color(0xFF203247)),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(icon, size: 18, color: iconColor),
+                  if (label != null) ...[
+                    const SizedBox(width: 4),
+                    Text(
+                      label!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: iconColor,
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
           ),
@@ -1976,33 +2697,37 @@ class _CompactMenuButton extends StatelessWidget {
       onSelected: onSelected,
       itemBuilder: (_) => itemBuilder(),
       child: Container(
-        margin: const EdgeInsets.only(left: 2, right: 6, top: 8, bottom: 8),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        height: 42,
+        margin: const EdgeInsets.only(right: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 10),
         decoration: BoxDecoration(
           color: darkMode ? const Color(0xFF1A2A3A) : Colors.white,
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: BorderRadius.circular(12),
           border: Border.all(
             color: darkMode ? const Color(0xFF6B5432) : const Color(0xFFD8C39D),
           ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.12),
-              blurRadius: 12,
-              offset: const Offset(0, 4),
-            ),
-          ],
         ),
-        child: const Row(
+        child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.tune_rounded, size: 18),
-            SizedBox(width: 8),
+            Icon(
+              Icons.more_horiz_rounded,
+              size: 18,
+              color: darkMode
+                  ? const Color(0xFFE8C77E)
+                  : const Color(0xFF203247),
+            ),
+            const SizedBox(width: 4),
             Text(
               'Menu',
-              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w800,
+                color: darkMode
+                    ? const Color(0xFFF7EFD8)
+                    : const Color(0xFF203247),
+              ),
             ),
-            SizedBox(width: 4),
-            Icon(Icons.expand_more_rounded, size: 18),
           ],
         ),
       ),
@@ -2018,15 +2743,18 @@ class _FloorTab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Tab(
-      height: 44,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 2),
+      height: 40,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.layers_outlined, size: 15),
-            const SizedBox(width: 6),
-            Text('$label Floor'),
+            const Icon(Icons.layers_outlined, size: 14),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+            ),
           ],
         ),
       ),
@@ -2187,4 +2915,560 @@ class _LayoutSnapshot {
     'wallThickness': wallThickness,
     'useMeters': useMeters,
   });
+}
+
+/// CAD-style rulers drawn on top of the canvas, aligned to the live
+/// zoom/pan transform so ticks always correspond to plan coordinates.
+class _PlanRulerPainter extends CustomPainter {
+  _PlanRulerPainter({
+    required this.controller,
+    required this.useMeters,
+    required this.darkMode,
+  }) : super(repaint: controller);
+
+  final TransformationController controller;
+  final bool useMeters;
+  final bool darkMode;
+
+  static const double _worldPxPerFt = 20.0;
+  static const double _strip = 24.0;
+  static const int _majorEvery = 5;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final m = controller.value;
+    final scale = (m.entry(0, 0).abs() + m.entry(1, 1).abs()) / 2;
+    if (scale <= 0) return;
+    final tx = m.entry(0, 3);
+    final ty = m.entry(1, 3);
+
+    final strip = Paint()
+      ..color = darkMode ? const Color(0xFF141E2A) : const Color(0xFFF1ECDF);
+    canvas.drawRect(Rect.fromLTWH(0, 0, size.width, _strip), strip);
+    canvas.drawRect(Rect.fromLTWH(0, 0, _strip, size.height), strip);
+
+    final divider = Paint()
+      ..color = darkMode
+          ? const Color(0xFFD9B869).withValues(alpha: 0.7)
+          : const Color(0xFF5C4A24).withValues(alpha: 0.6)
+      ..strokeWidth = 1;
+    canvas.drawLine(Offset(_strip, 0), Offset(_strip, size.height), divider);
+    canvas.drawLine(Offset(0, _strip), Offset(size.width, _strip), divider);
+
+    final area = size.width - _strip;
+    final leftSpace = 0.0 + _strip;
+    _drawTicks(canvas, ScaleAxis.horizontal, scale, tx, ty, area, leftSpace);
+
+    final depth = size.height - _strip;
+    _drawTicks(canvas, ScaleAxis.vertical, scale, tx, ty, depth, _strip);
+  }
+
+  void _drawTicks(
+    Canvas canvas,
+    ScaleAxis axis,
+    double scale,
+    double tx,
+    double ty,
+    double length,
+    double offset,
+  ) {
+    final minorColor = darkMode
+        ? const Color(0xFF74869B).withValues(alpha: 0.8)
+        : const Color(0xFF9A8A63).withValues(alpha: 0.85);
+    final majorColor = darkMode
+        ? const Color(0xFFE3C980)
+        : const Color(0xFF5C4A24);
+    final labelColor = darkMode
+        ? const Color(0xFFC3D0DE)
+        : const Color(0xFF4A3E28);
+
+    final travel = axis == ScaleAxis.horizontal ? tx : ty;
+    final footStepPx = scale * _worldPxPerFt;
+    final kStart = ((0 - travel) / footStepPx).floor();
+    final kEnd = ((length - travel) / footStepPx).ceil();
+
+    double lastLabel = double.negativeInfinity;
+
+    for (int k = kStart; k <= kEnd; k++) {
+      final pos = k * footStepPx + travel;
+      if (pos < 0 || pos > length) continue;
+      final isMajor = k % _majorEvery == 0;
+      final tickPixels = isMajor ? 9.0 : 4.5;
+
+      final paint = Paint()
+        ..color = isMajor ? majorColor : minorColor
+        ..strokeWidth = isMajor ? 1.2 : 0.8;
+
+      if (axis == ScaleAxis.horizontal) {
+        canvas.drawLine(
+          Offset(_strip + pos, 0),
+          Offset(_strip + pos, tickPixels),
+          paint,
+        );
+      } else {
+        canvas.drawLine(
+          Offset(0, _strip + pos),
+          Offset(tickPixels, _strip + pos),
+          paint,
+        );
+      }
+
+      if (isMajor) {
+        final labelAnchor = axis == ScaleAxis.horizontal
+            ? _strip + pos
+            : _strip + pos;
+        if (labelAnchor - lastLabel < 28) continue;
+        lastLabel = labelAnchor;
+
+        final ftValue = (k * _worldPxPerFt) / _worldPxPerFt;
+        final shown = useMeters ? ftValue * 0.3048 : ftValue;
+        final label = useMeters ? shown.toStringAsFixed(1) : k.toString();
+
+        final painter = TextPainter(
+          text: TextSpan(
+            text: label,
+            style: TextStyle(
+              fontSize: 9.5,
+              fontWeight: FontWeight.w700,
+              color: labelColor,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+
+        if (axis == ScaleAxis.horizontal) {
+          painter.paint(canvas, Offset(_strip + pos + 3, 6));
+        } else {
+          painter.paint(canvas, Offset(5, _strip + pos - painter.height - 3));
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _PlanRulerPainter oldDelegate) =>
+      oldDelegate.controller != controller ||
+      oldDelegate.useMeters != useMeters ||
+      oldDelegate.darkMode != darkMode;
+}
+
+enum ScaleAxis { horizontal, vertical }
+
+/// Floating read-out that shows the plan coordinate of the top-left corner
+/// and the current zoom. Includes a one-tap "fit" action.
+class _PlanHudChip extends StatelessWidget {
+  const _PlanHudChip({
+    required this.controller,
+    required this.useMeters,
+    required this.darkMode,
+    required this.onFit,
+  });
+
+  final TransformationController controller;
+  final bool useMeters;
+  final bool darkMode;
+  final VoidCallback onFit;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final m = controller.value;
+        final scale = (m.entry(0, 0).abs() + m.entry(1, 1).abs()) / 2;
+        final tx = m.entry(0, 3);
+        final ty = m.entry(1, 3);
+
+        double originX = scale > 0 ? -tx / scale / 20 : 0;
+        double originY = scale > 0 ? -ty / scale / 20 : 0;
+        var unit = 'ft';
+        if (useMeters) {
+          originX *= 0.3048;
+          originY *= 0.3048;
+          unit = 'm';
+        }
+
+        final text =
+            '(${originX.toStringAsFixed(1)}, ${originY.toStringAsFixed(1)}) $unit  -  ${scale.toStringAsFixed(1)}x';
+
+        return ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 250),
+          child: Material(
+            color: darkMode ? const Color(0xD9121B26) : const Color(0xE6FFFBF2),
+            elevation: 4,
+            borderRadius: BorderRadius.circular(12),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      text,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: darkMode
+                            ? const Color(0xFFD9C08A)
+                            : const Color(0xFF2B3A4C),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: onFit,
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.fit_screen_rounded,
+                        size: 16,
+                        color: darkMode
+                            ? const Color(0xFFE3C980)
+                            : const Color(0xFF4A3E28),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Bottom-sheet properties inspector for the selected room.
+class _RoomInspectorSheet extends StatefulWidget {
+  const _RoomInspectorSheet({
+    required this.room,
+    required this.useMeters,
+    required this.onChanged,
+    required this.onDelete,
+    required this.onDuplicate,
+  });
+
+  final RoomModel room;
+  final bool useMeters;
+  final VoidCallback onChanged;
+  final VoidCallback onDelete;
+  final VoidCallback onDuplicate;
+
+  @override
+  State<_RoomInspectorSheet> createState() => _RoomInspectorSheetState();
+}
+
+class _RoomInspectorSheetState extends State<_RoomInspectorSheet> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _widthCtrl;
+  late final TextEditingController _heightCtrl;
+  double _step = 1;
+
+  double _displayFromPx(double px) =>
+      widget.useMeters ? (px / 20) * 0.3048 : px / 20;
+
+  double _pxFromDisplay(double v) => (widget.useMeters ? v / 0.3048 : v) * 20;
+
+  String _displayText(double px) {
+    final value = _displayFromPx(px);
+    return widget.useMeters
+        ? value.toStringAsFixed(2)
+        : value.toStringAsFixed(1);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _step = widget.useMeters ? 0.3 : 1.0;
+    _nameCtrl = TextEditingController(
+      text: widget.room.customName ?? widget.room.name,
+    );
+    _widthCtrl = TextEditingController(text: _displayText(widget.room.width));
+    _heightCtrl = TextEditingController(text: _displayText(widget.room.height));
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _widthCtrl.dispose();
+    _heightCtrl.dispose();
+    super.dispose();
+  }
+
+  void _applyName(String value) {
+    final trimmed = value.trim();
+    widget.room
+      ..name = trimmed.isEmpty ? widget.room.type.label : trimmed
+      ..customName = trimmed.isEmpty ? null : trimmed;
+    widget.onChanged();
+  }
+
+  void _applyType(RoomType type) {
+    setState(() {
+      widget.room.type = type;
+      if (widget.room.customName == null) {
+        widget.room.name = type.label;
+      }
+    });
+    widget.onChanged();
+  }
+
+  void _applyWidthText(String value) {
+    final parsed = double.tryParse(value);
+    if (parsed == null || parsed <= 0) return;
+    widget.room.width = math.max(24, _pxFromDisplay(parsed));
+    setState(() => _widthCtrl.text = _displayText(widget.room.width));
+    widget.onChanged();
+  }
+
+  void _applyHeightText(String value) {
+    final parsed = double.tryParse(value);
+    if (parsed == null || parsed <= 0) return;
+    widget.room.height = math.max(24, _pxFromDisplay(parsed));
+    setState(() => _heightCtrl.text = _displayText(widget.room.height));
+    widget.onChanged();
+  }
+
+  void _stepWidth(double delta) {
+    final feet =
+        widget.room.width / 20 + (widget.useMeters ? delta / 0.3048 : delta);
+    widget.room.width = math.max(24, feet * 20);
+    setState(() => _widthCtrl.text = _displayText(widget.room.width));
+    widget.onChanged();
+  }
+
+  void _stepHeight(double delta) {
+    final feet =
+        widget.room.height / 20 + (widget.useMeters ? delta / 0.3048 : delta);
+    widget.room.height = math.max(24, feet * 20);
+    setState(() => _heightCtrl.text = _displayText(widget.room.height));
+    widget.onChanged();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final gold = Theme.of(context).colorScheme.secondary;
+    final labelColor = isDark
+        ? const Color(0xFFA9B6C5)
+        : const Color(0xFF5B697A);
+
+    final areaSqFt = widget.room.area / 400;
+    final areaLabel = widget.useMeters
+        ? 'Area: ${(areaSqFt * 0.092903).toStringAsFixed(1)} sq m'
+        : 'Area: ${areaSqFt.toStringAsFixed(1)} sq ft';
+
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 16,
+        right: 16,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 12,
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.tune, size: 20),
+                const SizedBox(width: 10),
+                Text(
+                  'Room Properties',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: isDark
+                        ? const Color(0xFFF4E7CE)
+                        : const Color(0xFF1E2A38),
+                  ),
+                ),
+                const Spacer(),
+                Text(
+                  areaLabel,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: gold,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _nameCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Room Name',
+                prefixIcon: Icon(Icons.label_outline, size: 18),
+                border: OutlineInputBorder(),
+              ),
+              onChanged: _applyName,
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<RoomType>(
+              initialValue: widget.room.type,
+              decoration: const InputDecoration(
+                labelText: 'Room Type',
+                prefixIcon: Icon(Icons.category_outlined, size: 18),
+                border: OutlineInputBorder(),
+              ),
+              items: RoomType.values
+                  .map((e) => DropdownMenuItem(value: e, child: Text(e.label)))
+                  .toList(),
+              onChanged: (v) {
+                if (v != null) _applyType(v);
+              },
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Expanded(
+                  child: _InspectorStepper(
+                    label: 'Width (${widget.useMeters ? 'm' : 'ft'})',
+                    controller: _widthCtrl,
+                    onChanged: _applyWidthText,
+                    onIncrement: () => _stepWidth(_step),
+                    onDecrement: () => _stepWidth(-_step),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _InspectorStepper(
+                    label: 'Height (${widget.useMeters ? 'm' : 'ft'})',
+                    controller: _heightCtrl,
+                    onChanged: _applyHeightText,
+                    onIncrement: () => _stepHeight(_step),
+                    onDecrement: () => _stepHeight(-_step),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Tip: drag the corner handles on the canvas, or type exact sizes here.',
+              style: TextStyle(fontSize: 11.5, color: labelColor),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(context);
+                    widget.onDelete();
+                  },
+                  icon: const Icon(Icons.delete_outline, size: 18),
+                  label: const Text('Delete'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFFD04A3A),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(context);
+                    widget.onDuplicate();
+                  },
+                  icon: const Icon(Icons.copy_rounded, size: 18),
+                  label: const Text('Duplicate'),
+                ),
+                const Spacer(),
+                ElevatedButton.icon(
+                  onPressed: () => Navigator.pop(context),
+                  icon: const Icon(Icons.done, size: 18),
+                  label: const Text('Done'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _InspectorStepper extends StatelessWidget {
+  const _InspectorStepper({
+    required this.label,
+    required this.controller,
+    required this.onChanged,
+    required this.onIncrement,
+    required this.onDecrement,
+  });
+
+  final String label;
+  final TextEditingController controller;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onIncrement;
+  final VoidCallback onDecrement;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            color: isDark ? const Color(0xFFA9B6C5) : const Color(0xFF5B697A),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Container(
+          height: 46,
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xFF0F1822) : const Color(0xFFF1EBDD),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: isDark ? const Color(0xFF3A4B5E) : const Color(0xFFD8C39D),
+            ),
+          ),
+          child: Row(
+            children: [
+              _iconButton(Icons.remove_rounded, onDecrement, isDark),
+              Expanded(
+                child: TextField(
+                  controller: controller,
+                  textAlign: TextAlign.center,
+                  keyboardType: TextInputType.number,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                  ),
+                  decoration: const InputDecoration(
+                    border: InputBorder.none,
+                    isDense: true,
+                    contentPadding: EdgeInsets.symmetric(vertical: 12),
+                  ),
+                  onChanged: onChanged,
+                ),
+              ),
+              _iconButton(Icons.add_rounded, onIncrement, isDark),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _iconButton(IconData icon, VoidCallback onTap, bool isDark) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap,
+      child: Container(
+        width: 42,
+        height: 46,
+        alignment: Alignment.center,
+        child: Icon(
+          icon,
+          size: 19,
+          color: isDark ? const Color(0xFFE3C980) : const Color(0xFF4A3E28),
+        ),
+      ),
+    );
+  }
 }
