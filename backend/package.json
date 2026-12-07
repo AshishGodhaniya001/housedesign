@@ -7,14 +7,20 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "test": "node --test test/"
+    "test": "node --test test/",
+    "migrate": "node src/db/migrate.js",
+    "migrate:status": "node src/db/migrate.js --status"
   },
   "dependencies": {
+    "bcryptjs": "^3.0.3",
     "better-sqlite3": "^11.8.1",
     "cors": "^2.8.5",
     "dotenv": "^17.3.1",
     "express": "^4.21.2",
-    "nodemailer": "^8.0.2"
+    "nodemailer": "^8.0.2",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "nodemon": "^3.1.10"
