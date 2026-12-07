@@ -95,8 +95,33 @@ flutter run --dart-define=API_LAN_BASE_URL=http://192.168.1.20:8000/api
 - `POST /api/layouts`
 - `PUT /api/layouts/:id`
 - `DELETE /api/layouts/:id`
+- `GET /api/layouts/:id/versions`
+- `POST /api/layouts/:id/restore/:version`
+- `GET /api/projects`
+- `POST /api/projects`
 - `POST /api/ai/generate-plan` (body: `{ "prompt": "..." }`, needs `GEMINI_API_KEY`)
 - `POST /api/ai/edit-plan` (body: `{ "prompt": "...", "currentProgram": {...} }`)
+
+## PostgreSQL and backend operations
+
+Create a PostgreSQL database with Neon or Supabase. Configure `DATABASE_URL` in Vercel with the provider's **pooled** connection URL for serverless traffic. Use a separate **direct** connection URL in a controlled migration job's `MIGRATION_DATABASE_URL`; migrations use session-level advisory locks. Set `DATABASE_SSL=verify-full`, distinct long random `CRON_SECRET` and `OTP_HASH_SECRET` values, SMTP credentials, and any AI provider keys in Vercel environment variables; do not commit `.env` files.
+
+For local development, copy `backend/.env.example` to `backend/.env`, set `DATABASE_URL` and `DATABASE_SSL`, then run:
+
+```bash
+cd backend
+npm ci
+npm run migrate
+npm start
+```
+
+Run `npm run migrate` against a target database before deploying app code, and use `npm run migrate:status` to inspect applied migrations. Migration files are numbered and forward-only. Use separate databases and credentials for development, staging, and production.
+
+The daily Vercel cron calls `/api/cron/cleanup` with `Authorization: Bearer $CRON_SECRET`. Enable provider-managed backups and point-in-time recovery (PITR), and periodically verify a restore into a separate database. The SQLite file remains available for local legacy access and the one-time importer (`npm run migrate:sqlite`).
+
+To import the old local planner database, back up `backend/data/planner.db`, run the PostgreSQL migrations, then stop the old backend and run `npm run migrate:sqlite -- "path/to/planner.db"` from `backend`. The import is idempotent. It copies users and owned layouts; users will need to sign in again because SQLite sessions are not transferred. PBKDF2 passwords are upgraded to bcrypt cost 12 after the user's next successful login. The importer reports layouts without a mapped owner or with malformed JSON as skipped.
+
+For local database integration tests, start the disposable database with `docker compose up -d postgres` from `backend`, then set `TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/royalnest_test` and `DATABASE_SSL=disable` before `npm test`.
 
 ## Live deployment
 

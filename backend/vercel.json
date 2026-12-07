@@ -11,5 +11,8 @@
       "src": "/(.*)",
       "dest": "src/server.js"
     }
+  ],
+  "crons": [
+    { "path": "/api/cron/cleanup", "schedule": "0 4 * * *" }
   ]
 }
