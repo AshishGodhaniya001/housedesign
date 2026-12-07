@@ -80,7 +80,7 @@ class _ResultScreenState extends State<ResultScreen>
   double _zoomLevel = 1.0;
   bool _panMode = false;
   bool _didAutoFit = false;
-  int? _currentLayoutId;
+  String? _currentLayoutId;
   String? _currentLayoutName;
   Map<String, dynamic>? _planSite;
   Map<String, dynamic>? _aiProgram;
@@ -163,7 +163,7 @@ class _ResultScreenState extends State<ResultScreen>
     final args = ModalRoute.of(context)?.settings.arguments;
     int requestedFloors = 1;
     bool autoOpen3d = false;
-    int? requestedLayoutId;
+    String? requestedLayoutId;
     String? requestedLayoutName;
     Map<String, dynamic>? rawSite;
     final rawRooms = <Map<String, dynamic>>[];
@@ -173,7 +173,7 @@ class _ResultScreenState extends State<ResultScreen>
       final map = args.map((k, v) => MapEntry(k.toString(), v));
       requestedFloors = (map['floors'] as num?)?.toInt() ?? 1;
       autoOpen3d = map['open3d'] == true;
-      requestedLayoutId = (map['layoutId'] as num?)?.toInt();
+      requestedLayoutId = map['layoutId']?.toString();
       final rawLayoutName = map['layoutName'];
       requestedLayoutName = rawLayoutName?.toString();
       if (map['site'] is Map) {
@@ -1397,8 +1397,7 @@ class _ResultScreenState extends State<ResultScreen>
           structures: structuresJson,
         );
         setState(() {
-          _currentLayoutId =
-              (updated['id'] as num?)?.toInt() ?? _currentLayoutId;
+          _currentLayoutId = updated['id']?.toString() ?? _currentLayoutId;
           _currentLayoutName = (updated['name'] ?? requestedName).toString();
         });
         _markCurrentLayoutSaved();
@@ -1412,7 +1411,7 @@ class _ResultScreenState extends State<ResultScreen>
           structures: structuresJson,
         );
         setState(() {
-          _currentLayoutId = (created['id'] as num?)?.toInt();
+          _currentLayoutId = created['id']?.toString();
           _currentLayoutName = (created['name'] ?? requestedName).toString();
         });
         _markCurrentLayoutSaved();
@@ -1480,7 +1479,7 @@ class _ResultScreenState extends State<ResultScreen>
                         .toString();
                     final subtitle =
                         'ID ${item['id']} | Floors ${item['floors']} | Rooms ${item['roomsCount'] ?? 0}';
-                    final id = (item['id'] as num?)?.toInt();
+                    final id = item['id']?.toString();
 
                     return ListTile(
                       title: Text(title),
@@ -1554,10 +1553,10 @@ class _ResultScreenState extends State<ResultScreen>
           return;
         }
 
-        final selectedId = (action['id'] as num?)?.toInt();
+        final selectedId = action['id']?.toString();
         final selectedName = (action['name'] ?? 'Untitled Layout').toString();
         final kind = (action['action'] ?? '').toString();
-        if (selectedId == null) {
+        if (selectedId == null || selectedId.isEmpty) {
           continue;
         }
 
@@ -2900,7 +2899,7 @@ class _LayoutSnapshot {
   final List<StructureModel> structures;
   final List<int> floorLevels;
   final int currentFloor;
-  final int? currentLayoutId;
+  final String? currentLayoutId;
   final String? currentLayoutName;
   final double wallThickness;
   final bool useMeters;

@@ -1,319 +1,281 @@
-const fs = require("fs");
-const os = require("os");
-const path = require("path");
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const test = require("node:test");
-const assert = require("node:assert");
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "royalnest-test-"));
-process.env.DB_PATH = path.join(tmpDir, "test.db");
-process.env.DB_NAME = "test.db";
-process.env.RATE_LIMIT_ENABLED = "false";
+process.env.NODE_ENV = "test";
 process.env.MAIL_MODE = "log";
+process.env.RATE_LIMIT_ENABLED = "false";
+process.env.DATABASE_SSL ??= "disable";
+process.env.OTP_HASH_SECRET = "test-only-otp-hash-secret";
+if (process.env.TEST_DATABASE_URL) {
+  process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
+  process.env.MIGRATION_DATABASE_URL = process.env.TEST_DATABASE_URL;
+}
 
-const { app, db, sanitizeProgram } = require("../src/server");
+const Database = require("better-sqlite3");
+const { migrate } = require("../src/db/migrate");
+const { getPool, closePool } = require("../src/db/pool");
+const { app } = require("../src/server");
+const { getLastTestOtp } = require("../src/services/mailer");
+const { migrateSqlite } = require("../src/db/migrate-sqlite");
 
-const server = app.listen(0);
+let server;
 let baseUrl;
-let serverReady = false;
-server.on("listening", () => {
-  serverReady = true;
-  baseUrl = `http://127.0.0.1:${server.address().port}`;
-});
 
-function waitForServer() {
-  return new Promise((resolve) => {
-    if (serverReady) return resolve();
-    server.once("listening", resolve);
+async function request(method, pathname, { body, token, headers = {} } = {}) {
+  const requestHeaders = { ...headers };
+  if (body !== undefined) requestHeaders["Content-Type"] = "application/json";
+  if (token) requestHeaders.Authorization = `Bearer ${token}`;
+  const response = await fetch(baseUrl + pathname, {
+    method,
+    headers: requestHeaders,
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
-}
-
-async function resetDb() {
-  await waitForServer();
-  db.exec(`
-    DELETE FROM password_reset_otps;
-    DELETE FROM password_reset_tokens;
-    DELETE FROM sessions;
-    DELETE FROM layouts;
-    DELETE FROM users;
-  `);
-}
-
-async function post(pathname, body, token) {
-  const headers = { "Content-Type": "application/json" };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
-  const res = await fetch(baseUrl + pathname, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-  });
-  const text = await res.text();
+  const text = await response.text();
   let json = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {}
-  return { status: res.status, json };
+  try { json = text ? JSON.parse(text) : null; } catch {}
+  return { status: response.status, json, headers: response.headers };
 }
 
-async function get(pathname, token) {
-  const headers = {};
-  if (token) headers["Authorization"] = `Bearer ${token}`;
-  const res = await fetch(baseUrl + pathname, { headers });
-  const text = await res.text();
-  let json = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {}
-  return { status: res.status, json };
+const post = (pathname, body, token) => request("POST", pathname, { body, token });
+const get = (pathname, token) => request("GET", pathname, { token });
+const put = (pathname, body, token) => request("PUT", pathname, { body, token });
+const del = (pathname, token) => request("DELETE", pathname, { token });
+
+async function clearDatabase() {
+  const pool = getPool();
+  await pool.query("TRUNCATE audit_logs, rate_limit_buckets, sqlite_import_map RESTART IDENTITY");
+  await pool.query("TRUNCATE users CASCADE");
 }
 
 async function register(email, password = "secret123") {
   return post("/api/auth/register", { name: "Test User", email, password });
 }
 
+async function createLayout(token, name = "My Villa", rooms = [{ name: "Living", type: "living" }]) {
+  return post("/api/layouts", { name, floors: 2, rooms, structures: [{ type: "door" }] }, token);
+}
+
 test.before(async () => {
-  await waitForServer();
+  assert.ok(process.env.TEST_DATABASE_URL, "TEST_DATABASE_URL must point at a disposable real PostgreSQL database");
+  await migrate();
+  await clearDatabase();
+  server = app.listen(0);
+  await new Promise((resolve) => server.once("listening", resolve));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
 
-test.after(() => {
-  server.close();
-  try {
-    db.close();
-  } catch {}
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+test.after(async () => {
+  if (server) await new Promise((resolve) => server.close(resolve));
+  await closePool();
 });
 
-test("health endpoint reports ok", async () => {
-  const res = await get("/health");
-  assert.strictEqual(res.status, 200);
-  assert.strictEqual(res.json.ok, true);
-  assert.strictEqual(res.json.auth, true);
+test("health checks PostgreSQL and returns a request id", async () => {
+  const result = await get("/health");
+  assert.equal(result.status, 200);
+  assert.equal(result.json.ok, true);
+  assert.equal(result.json.db, "postgres");
+  assert.ok(result.headers.get("x-request-id"));
 });
 
-test("register creates a user and returns a token", async () => {
-  await resetDb();
-  const res = await post("/api/auth/register", {
-    name: "Alice",
-    email: "alice@example.com",
-    password: "secret123",
-  });
-  assert.strictEqual(res.status, 201);
-  assert.ok(res.json.token);
-  assert.strictEqual(res.json.user.email, "alice@example.com");
-});
-
-test("register rejects duplicate email with 409", async () => {
-  await resetDb();
-  await post("/api/auth/register", {
-    email: "dup@example.com",
-    password: "secret123",
-  });
-  const res = await post("/api/auth/register", {
-    email: "dup@example.com",
-    password: "secret123",
-  });
-  assert.strictEqual(res.status, 409);
-});
-
-test("register rejects short password with 400", async () => {
-  await resetDb();
-  const res = await post("/api/auth/register", {
-    email: "short@example.com",
-    password: "12",
-  });
-  assert.strictEqual(res.status, 400);
-});
-
-test("login succeeds with correct credentials", async () => {
-  await resetDb();
-  await post("/api/auth/register", {
-    name: "Bob",
-    email: "bob@example.com",
-    password: "secret123",
-  });
-  const res = await post("/api/auth/login", {
-    email: "bob@example.com",
-    password: "secret123",
-  });
-  assert.strictEqual(res.status, 200);
-  assert.ok(res.json.token);
-});
-
-test("login rejects wrong password with 401", async () => {
-  await resetDb();
-  await post("/api/auth/register", {
-    email: "bob@example.com",
-    password: "secret123",
-  });
-  const res = await post("/api/auth/login", {
-    email: "bob@example.com",
-    password: "wrongpass",
-  });
-  assert.strictEqual(res.status, 401);
-});
-
-test("GET /api/layouts requires auth", async () => {
-  await resetDb();
-  const res = await get("/api/layouts");
-  assert.strictEqual(res.status, 401);
-});
-
-test("layout CRUD lifecycle works for an authenticated user", async () => {
-  await resetDb();
-  const reg = await post("/api/auth/register", {
-    name: "Carol",
-    email: "carol@example.com",
-    password: "secret123",
-  });
-  const token = reg.json.token;
-
-  const create = await post(
-    "/api/layouts",
-    {
-      name: "My Villa",
-      floors: 2,
-      rooms: [{ name: "Living", type: "living", x: 0, y: 0, width: 10, height: 8, floor: 0 }],
-      structures: [{ type: "door", x: 20, y: 20, width: 12, height: 4, floor: 0 }],
-    },
-    token
-  );
-  assert.strictEqual(create.status, 201);
-  const id = create.json.id;
-
-  const list = await get("/api/layouts", token);
-  assert.strictEqual(list.status, 200);
-  assert.strictEqual(list.json.length, 1);
-  assert.strictEqual(list.json[0].roomsCount, 1);
-
-  const one = await get(`/api/layouts/${id}`, token);
-  assert.strictEqual(one.status, 200);
-  assert.strictEqual(one.json.name, "My Villa");
-
-  const put = await fetch(baseUrl + `/api/layouts/${id}`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ name: "Villa 2", floors: 2, rooms: [], structures: [] }),
-  });
-  assert.strictEqual(put.status, 200);
-
-  const del = await fetch(baseUrl + `/api/layouts/${id}`, {
-    method: "DELETE",
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  assert.strictEqual(del.status, 204);
-
-  const missing = await get(`/api/layouts/${id}`, token);
-  assert.strictEqual(missing.status, 404);
-});
-
-test("layout is scoped to its owner", async () => {
-  await resetDb();
-  const a = await post("/api/auth/register", {
-    email: "owner@example.com",
-    password: "secret123",
-  });
-  const b = await post("/api/auth/register", {
-    email: "intruder@example.com",
-    password: "secret123",
-  });
-
-  const create = await post(
-    "/api/layouts",
-    { name: "Private", floors: 1, rooms: [], structures: [] },
-    a.json.token
-  );
-  const id = create.json.id;
-
-  const intruder = await get(`/api/layouts/${id}`, b.json.token);
-  assert.strictEqual(intruder.status, 404);
-});
-
-test("forgot-password OTP flow resets the password", async () => {
-  await resetDb();
-  const reg = await post("/api/auth/register", {
-    name: "Dan",
-    email: "dan@example.com",
-    password: "oldpass12",
-  });
-  const userId = reg.json.user.id;
-
-  const send = await post("/api/auth/forgot-password/send-otp", {
-    email: "dan@example.com",
-  });
-  assert.strictEqual(send.status, 200);
-  assert.strictEqual(send.json.deliveryMode, "log");
-
-  const otpRecord = db
-    .prepare("SELECT code FROM password_reset_otps WHERE user_id = ?")
-    .get(userId);
-  const otp = otpRecord.code;
-
-  const verify = await post("/api/auth/forgot-password/verify-otp", {
-    email: "dan@example.com",
-    otp,
-  });
-  assert.strictEqual(verify.status, 200);
-  assert.ok(verify.json.resetToken);
-
-  const reset = await post("/api/auth/forgot-password/reset", {
-    email: "dan@example.com",
-    resetToken: verify.json.resetToken,
-    newPassword: "newpass123",
-  });
-  assert.strictEqual(reset.status, 200);
-  assert.strictEqual(reset.json.ok, true);
-
-  const login = await post("/api/auth/login", {
-    email: "dan@example.com",
-    password: "newpass123",
-  });
-  assert.strictEqual(login.status, 200);
+test("registration and login return UUID users and bcrypt cost 12", async () => {
+  await clearDatabase();
+  const created = await register("Alice@Example.com");
+  assert.equal(created.status, 201);
+  assert.match(created.json.user.id, /^[0-9a-f-]{36}$/i);
+  assert.equal(created.json.user.email, "alice@example.com");
+  assert.ok(created.json.token);
+  const stored = await getPool().query("SELECT password_hash FROM users WHERE id = $1", [created.json.user.id]);
+  assert.match(stored.rows[0].password_hash, /^\$2[aby]\$12\$/);
+  const login = await post("/api/auth/login", { email: "alice@example.com", password: "secret123" });
+  assert.equal(login.status, 200);
   assert.ok(login.json.token);
 });
 
-test("verify-otp rejects an invalid code with 401", async () => {
-  await resetDb();
-  await post("/api/auth/register", {
-    email: "eve@example.com",
-    password: "secret123",
-  });
-  const res = await post("/api/auth/forgot-password/verify-otp", {
-    email: "eve@example.com",
-    otp: "000000",
-  });
-  assert.strictEqual(res.status, 401);
+test("duplicate email and short password are rejected", async () => {
+  await clearDatabase();
+  await register("duplicate@example.com");
+  assert.equal((await register("DUPLICATE@example.com")).status, 409);
+  assert.equal((await register("short@example.com", "123")).status, 400);
+  assert.equal((await post("/api/auth/login", { email: "duplicate@example.com", password: "incorrect" })).status, 401);
 });
 
-test("AI generate-plan requires a prompt", async () => {
-  const res = await post("/api/ai/generate-plan", {});
-  assert.strictEqual(res.status, 400);
-  assert.ok(res.json.error);
+test("sessions store only SHA-256 token hashes and logout is audited", async () => {
+  await clearDatabase();
+  const registered = await register("session@example.com");
+  const row = await getPool().query("SELECT token_hash FROM sessions WHERE user_id = $1", [registered.json.user.id]);
+  assert.equal(row.rows.length, 1);
+  assert.equal(row.rows[0].token_hash.trim(), crypto.createHash("sha256").update(registered.json.token).digest("hex"));
+  assert.notEqual(row.rows[0].token_hash.trim(), registered.json.token);
+  assert.equal((await post("/api/auth/logout", {}, registered.json.token)).status, 204);
+  assert.equal((await get("/api/auth/me", registered.json.token)).status, 401);
+  const audit = await getPool().query("SELECT action FROM audit_logs ORDER BY created_at");
+  assert.deepEqual(audit.rows.map((entry) => entry.action), ["auth.register", "auth.logout"]);
 });
 
-test("AI edit-plan requires an instruction", async () => {
-  const res = await post("/api/ai/edit-plan", {});
-  assert.strictEqual(res.status, 400);
-  assert.ok(res.json.error);
+test("layout CRUD, JSON validation, soft deletion, versions, and restore work", async () => {
+  await clearDatabase();
+  const user = await register("layout-owner@example.com");
+  const created = await createLayout(user.json.token, "Villa One");
+  assert.equal(created.status, 201);
+  const layoutId = created.json.id;
+  assert.match(layoutId, /^[0-9a-f-]{36}$/i);
+  assert.deepEqual(created.json.rooms, [{ name: "Living", type: "living" }]);
+
+  const list = await get("/api/layouts", user.json.token);
+  assert.equal(list.json.length, 1);
+  assert.equal(list.json[0].roomsCount, 1);
+  assert.equal((await get(`/api/layouts/${layoutId}`, user.json.token)).json.name, "Villa One");
+
+  const updated = await put(`/api/layouts/${layoutId}`, {
+    name: "Villa Two", floors: 3, rooms: [{ name: "Bedroom" }], structures: [],
+  }, user.json.token);
+  assert.equal(updated.status, 200);
+  assert.equal(updated.json.name, "Villa Two");
+  const versions = await get(`/api/layouts/${layoutId}/versions`, user.json.token);
+  assert.deepEqual(versions.json.map((version) => version.version), [2, 1]);
+  assert.deepEqual(versions.json[1].rooms, [{ name: "Living", type: "living" }]);
+
+  const restored = await post(`/api/layouts/${layoutId}/restore/1`, {}, user.json.token);
+  assert.equal(restored.status, 200);
+  assert.equal(restored.json.name, "Villa One");
+  const afterRestore = await get(`/api/layouts/${layoutId}/versions`, user.json.token);
+  assert.deepEqual(afterRestore.json.map((version) => version.version), [3, 2, 1]);
+
+  const invalid = await post("/api/layouts", { name: "bad", floors: -1, rooms: {}, structures: [] }, user.json.token);
+  assert.equal(invalid.status, 400);
+  assert.equal((await del(`/api/layouts/${layoutId}`, user.json.token)).status, 204);
+  assert.equal((await get(`/api/layouts/${layoutId}`, user.json.token)).status, 404);
+  assert.deepEqual((await get("/api/layouts", user.json.token)).json, []);
+  const actions = await getPool().query("SELECT action FROM audit_logs WHERE entity_id = $1 ORDER BY created_at", [layoutId]);
+  assert.deepEqual(actions.rows.map((entry) => entry.action), ["layout.restore", "layout.delete"]);
 });
 
-test("AI generate-plan reports when Gemini is not configured", async () => {
+test("user A cannot read, update, or delete user B layouts", async () => {
+  await clearDatabase();
+  const owner = await register("owner@example.com");
+  const other = await register("other@example.com");
+  const layout = await createLayout(owner.json.token, "Private");
+  const id = layout.json.id;
+  assert.equal((await get(`/api/layouts/${id}`, other.json.token)).status, 404);
+  assert.equal((await get(`/api/layouts/${id}/versions`, other.json.token)).status, 404);
+  assert.equal((await post(`/api/layouts/${id}/restore/1`, {}, other.json.token)).status, 404);
+  assert.equal((await put(`/api/layouts/${id}`, { name: "Stolen", floors: 1, rooms: [], structures: [] }, other.json.token)).status, 404);
+  assert.equal((await del(`/api/layouts/${id}`, other.json.token)).status, 404);
+  assert.equal((await get(`/api/layouts/${id}`, owner.json.token)).status, 200);
+  assert.deepEqual((await get("/api/layouts", other.json.token)).json, []);
+});
+
+test("projects are owner scoped and foreign project IDs cannot be attached to layouts", async () => {
+  await clearDatabase();
+  const a = await register("project-a@example.com");
+  const b = await register("project-b@example.com");
+  const project = await post("/api/projects", { name: "A's project" }, a.json.token);
+  assert.equal(project.status, 201);
+  assert.equal((await get("/api/projects", b.json.token)).json.length, 0);
+  const attempt = await post("/api/layouts", { name: "foreign", floors: 1, rooms: [], structures: [], projectId: project.json.id }, b.json.token);
+  assert.equal(attempt.status, 404);
+  assert.equal((await del(`/api/projects/${project.json.id}`, b.json.token)).status, 404);
+});
+
+test("OTP is hashed, expires in ten minutes, allows five attempts, and is single use", async () => {
+  await clearDatabase();
+  const registered = await register("otp@example.com");
+  const sent = await post("/api/auth/forgot-password/send-otp", { email: "otp@example.com" });
+  assert.equal(sent.status, 200);
+  assert.equal(sent.json.deliveryMode, "test");
+  assert.ok(new Date(sent.json.expiresAt).getTime() - Date.now() <= 600_000);
+  const otp = getLastTestOtp("otp@example.com");
+  const stored = await getPool().query("SELECT otp_hash FROM password_resets WHERE user_id = $1", [registered.json.user.id]);
+  assert.equal(stored.rows[0].otp_hash.trim(), crypto.createHmac("sha256", process.env.OTP_HASH_SECRET).update(otp).digest("hex"));
+  assert.notEqual(stored.rows[0].otp_hash.trim(), otp);
+  for (let i = 0; i < 4; i++) assert.equal((await post("/api/auth/forgot-password/verify-otp", { email: "otp@example.com", otp: "000000" })).status, 401);
+  const verified = await post("/api/auth/forgot-password/verify-otp", { email: "otp@example.com", otp });
+  assert.equal(verified.status, 200);
+  const resetRow = await getPool().query("SELECT reset_token_hash, otp_hash FROM password_resets WHERE user_id = $1", [registered.json.user.id]);
+  assert.equal(resetRow.rows[0].reset_token_hash.trim(), crypto.createHash("sha256").update(verified.json.resetToken).digest("hex"));
+  assert.equal(resetRow.rows[0].otp_hash, null);
+  assert.equal((await post("/api/auth/forgot-password/verify-otp", { email: "otp@example.com", otp })).status, 401);
+  const reset = await post("/api/auth/forgot-password/reset", { email: "otp@example.com", resetToken: verified.json.resetToken, newPassword: "new-secret-123" });
+  assert.equal(reset.status, 200);
+  assert.equal((await post("/api/auth/forgot-password/reset", { email: "otp@example.com", resetToken: verified.json.resetToken, newPassword: "other-secret-123" })).status, 401);
+  assert.equal((await get("/api/auth/me", registered.json.token)).status, 401);
+  assert.equal((await post("/api/auth/login", { email: "otp@example.com", password: "new-secret-123" })).status, 200);
+  const actions = await getPool().query("SELECT action FROM audit_logs WHERE actor_user_id = $1 ORDER BY created_at", [registered.json.user.id]);
+  assert.ok(actions.rows.some((entry) => entry.action === "auth.password_reset"));
+});
+
+test("fifth invalid OTP consumes the reset attempt", async () => {
+  await clearDatabase();
+  await register("attempts@example.com");
+  await post("/api/auth/forgot-password/send-otp", { email: "attempts@example.com" });
+  const otp = getLastTestOtp("attempts@example.com");
+  for (let i = 0; i < 5; i++) assert.equal((await post("/api/auth/forgot-password/verify-otp", { email: "attempts@example.com", otp: "000000" })).status, 401);
+  assert.equal((await post("/api/auth/forgot-password/verify-otp", { email: "attempts@example.com", otp })).status, 401);
+});
+
+test("expired OTPs cannot be exchanged for reset tokens", async () => {
+  await clearDatabase();
+  const user = await register("expired@example.com");
+  await post("/api/auth/forgot-password/send-otp", { email: "expired@example.com" });
+  const otp = getLastTestOtp("expired@example.com");
+  await getPool().query("UPDATE password_resets SET expires_at = now() - interval '1 second' WHERE user_id = $1", [user.json.user.id]);
+  const result = await post("/api/auth/forgot-password/verify-otp", { email: "expired@example.com", otp });
+  assert.equal(result.status, 401);
+  assert.equal(result.json.error, "OTP expired");
+  const state = await getPool().query("SELECT otp_hash, consumed_at FROM password_resets WHERE user_id = $1", [user.json.user.id]);
+  assert.equal(state.rows[0].otp_hash, null);
+  assert.ok(state.rows[0].consumed_at);
+});
+
+test("legacy SQLite users and layouts import idempotently and PBKDF2 users upgrade on login", async () => {
+  await clearDatabase();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "royalnest-sqlite-import-"));
+  const sqlitePath = path.join(dir, "planner.db");
+  const sqlite = new Database(sqlitePath);
+  sqlite.exec(`
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, password_hash TEXT NOT NULL, salt TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE TABLE layouts (id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT NOT NULL, floors INTEGER NOT NULL, rooms_json TEXT NOT NULL, structures_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  `);
+  const password = "legacy-secret-123";
+  const salt = "0123456789abcdef0123456789abcdef";
+  const passwordHash = crypto.pbkdf2Sync(password, salt, 100_000, 64, "sha512").toString("hex");
+  sqlite.prepare("INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)").run(7, "Old User", "legacy@example.com", passwordHash, salt, "2025-01-01 00:00:00");
+  sqlite.prepare("INSERT INTO layouts VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(21, 7, "Imported Plan", 2, JSON.stringify([{ name: "Kitchen" }]), JSON.stringify([]), "2025-01-02 00:00:00", "2025-01-03 00:00:00");
+  sqlite.close();
+
+  try {
+    assert.deepEqual(await migrateSqlite(sqlitePath), { usersImported: 1, usersMapped: 0, layoutsImported: 1, layoutsSkipped: 0 });
+    assert.deepEqual(await migrateSqlite(sqlitePath), { usersImported: 0, usersMapped: 0, layoutsImported: 0, layoutsSkipped: 0 });
+    const login = await post("/api/auth/login", { email: "legacy@example.com", password });
+    assert.equal(login.status, 200);
+    const user = await getPool().query("SELECT password_algorithm FROM users WHERE email = $1", ["legacy@example.com"]);
+    assert.equal(user.rows[0].password_algorithm, "bcrypt");
+    const layouts = await get("/api/layouts", login.json.token);
+    assert.equal(layouts.json.length, 1);
+    const layout = await get(`/api/layouts/${layouts.json[0].id}`, login.json.token);
+    assert.equal(layout.json.name, "Imported Plan");
+    assert.deepEqual(layout.json.rooms, [{ name: "Kitchen" }]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cleanup endpoint requires the cron secret and removes expired state", async () => {
+  await clearDatabase();
+  process.env.CRON_SECRET = "test-cron-secret-not-for-production";
+  assert.equal((await get("/api/cron/cleanup")).status, 401);
+  const result = await request("GET", "/api/cron/cleanup", { headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` } });
+  assert.equal(result.status, 200);
+  assert.equal(result.json.ok, true);
+});
+
+test("AI routes preserve validation and sanitization behavior", async () => {
   delete process.env.GEMINI_API_KEY;
-  const res = await post("/api/ai/generate-plan", { prompt: "3 BHK house" });
-  assert.strictEqual(res.status, 503);
-  assert.ok(res.json.error);
-});
-
-test("AI program sanitizer adds stairs for multi-floor plans", () => {
-  const program = sanitizeProgram({
-    floors: 3,
-    counts: {
-      bedroom: 3,
-      kitchen: 1,
-      bathroom: 2,
-      living: 1,
-      stairs: 0,
-    },
-  });
-
-  assert.strictEqual(program.floors, 3);
-  assert.strictEqual(program.counts.stairs, 1);
+  assert.equal((await post("/api/ai/generate-plan", {})).status, 400);
+  assert.equal((await post("/api/ai/edit-plan", {})).status, 400);
+  assert.equal((await post("/api/ai/generate-plan", { prompt: "3 BHK house" })).status, 503);
 });

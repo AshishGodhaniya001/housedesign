@@ -74,7 +74,7 @@ class _InputScreenState extends State<InputScreen> {
             .take(8)
             .map(
               (item) => PlannerDesignInfo(
-                id: (item['id'] as num?)?.toInt(),
+                id: item['id']?.toString(),
                 name: (item['name'] ?? 'Untitled').toString(),
                 detail:
                     'Floors ${item['floors'] ?? 1} - Rooms ${item['roomsCount'] ?? 0}',
@@ -227,7 +227,7 @@ class _InputScreenState extends State<InputScreen> {
                         const SizedBox(height: 8),
                     itemBuilder: (context, index) {
                       final item = layouts[index];
-                      final id = (item['id'] as num?)?.toInt() ?? 0;
+                      final id = item['id']?.toString() ?? '';
                       final name = (item['name'] ?? 'Untitled Plan').toString();
                       final updatedAt = (item['updatedAt'] ?? '')
                           .toString()
@@ -318,8 +318,8 @@ class _InputScreenState extends State<InputScreen> {
       final picked = await _pickCloudPlan(layouts);
       if (!mounted || picked == null) return;
 
-      final selectedId = (picked['id'] as num?)?.toInt();
-      if (selectedId == null || selectedId <= 0) return;
+      final selectedId = picked['id']?.toString();
+      if (selectedId == null || selectedId.isEmpty) return;
 
       final open3d = picked['open3d'] == true;
       final payload = await ApiService.fetchLayoutById(

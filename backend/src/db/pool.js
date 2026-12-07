@@ -1,4 +1,7 @@
+require("dotenv").config();
+
 const { Pool } = require("pg");
+const logger = require("pino")({ level: process.env.LOG_LEVEL || "info" });
 
 let pool;
 
@@ -9,14 +12,19 @@ function getPool() {
   }
 
   const sslMode = String(process.env.DATABASE_SSL || "require").toLowerCase();
-  const ssl = sslMode === "disable"
-    ? false
-    : { rejectUnauthorized: sslMode === "verify-full" };
+  if (!["disable", "require", "verify-full"].includes(sslMode)) {
+    throw new Error("DATABASE_SSL must be disable, require, or verify-full");
+  }
+  const max = Number(process.env.PG_POOL_MAX || 5);
+  if (!Number.isInteger(max) || max < 1 || max > 20) {
+    throw new Error("PG_POOL_MAX must be an integer from 1 to 20");
+  }
+  const ssl = sslMode === "disable" ? false : { rejectUnauthorized: true };
 
   pool = new Pool({
     connectionString: process.env.DATABASE_URL,
     ssl,
-    max: Number(process.env.PG_POOL_MAX || 5),
+    max,
     idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 5_000,
     allowExitOnIdle: process.env.NODE_ENV === "test",
@@ -24,7 +32,7 @@ function getPool() {
   });
   pool.on("error", (error) => {
     // Do not print query data or credentials from provider error objects.
-    console.error(JSON.stringify({ level: "error", event: "pg_pool_error", code: error.code }));
+    logger.error({ event: "pg_pool_error", code: error.code }, "PostgreSQL pool error");
   });
   return pool;
 }

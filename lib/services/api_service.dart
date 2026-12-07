@@ -404,7 +404,7 @@ class ApiService {
   }
 
   static Future<Map<String, dynamic>> fetchLayoutById(
-    int id, {
+    String id, {
     required String token,
   }) async {
     final response = await _send(
@@ -440,7 +440,7 @@ class ApiService {
 
   static Future<Map<String, dynamic>> updateLayout({
     required String token,
-    required int id,
+    required String id,
     required String name,
     required int floors,
     required List<Map<String, dynamic>> rooms,
@@ -463,7 +463,7 @@ class ApiService {
     return _decodeJson(response);
   }
 
-  static Future<void> deleteLayout(int id, {required String token}) async {
+  static Future<void> deleteLayout(String id, {required String token}) async {
     final response = await _send(
       '/layouts/$id',
       (uri) => http.delete(uri, headers: _headers(token: token)),
