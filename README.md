@@ -98,7 +98,7 @@ flutter run --dart-define=API_LAN_BASE_URL=http://192.168.1.20:8000/api
 - `POST /api/ai/generate-plan` (body: `{ "prompt": "..." }`, needs `GEMINI_API_KEY`)
 - `POST /api/ai/edit-plan` (body: `{ "prompt": "...", "currentProgram": {...} }`)
 
-## Live Deployment
+## Live deployment
 
 Frontend (User Interface):
 https://housedesign-77rnl8ezc-ashishs-projects-46c3bc24.vercel.app/
@@ -106,8 +106,10 @@ https://housedesign-77rnl8ezc-ashishs-projects-46c3bc24.vercel.app/
 Backend API:
 https://skill-deploy-xllj7w57xx-eub64sjfm-codex-agent-deploys.vercel.app/
 
----
-lutter run --dart-define=API_BASE_URL=[https://skill-deploy-xllj7w57xx-codex-agent-deploys.vercel.app]
+To use the deployed API when running Flutter locally:
+
+```bash
+flutter run --dart-define=API_BASE_URL=https://skill-deploy-xllj7w57xx-eub64sjfm-codex-agent-deploys.vercel.app/api
 ```
 
 ## 3D preview
